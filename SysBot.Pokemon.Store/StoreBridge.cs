@@ -663,19 +663,21 @@ public sealed class StoreBridge<T> where T : PKM, new()
         // Paying customers get the same queue boost as favored Discord roles (Queues > Favoritism settings decide how
         // far ahead they go; free users are never starved).
         var favored = _settings.PriorityForStoreOrders;
+        // HOME-tracked Pokemon must keep their original trainer, so never rewrite the OT for them.
+        var keepOT = pokemon.Any(p => p is IHomeTrack { HasTracker: true });
         PokeTradeDetail<T> detail;
         PokeRoutineType routine;
         if (total == 1)
         {
             routine = PokeRoutineType.LinkTrade;
             detail = new PokeTradeDetail<T>(pokemon[0], trainer, notifier, PokeTradeType.Specific, order.TradeCode,
-                favored, uniqueTradeID: uniqueTradeId);
+                favored, uniqueTradeID: uniqueTradeId, ignoreAutoOT: keepOT);
         }
         else
         {
             routine = PokeRoutineType.Batch;
             detail = new PokeTradeDetail<T>(pokemon[0], trainer, notifier, PokeTradeType.Batch, order.TradeCode,
-                favored, null, 1, total, false, uniqueTradeID: uniqueTradeId)
+                favored, null, 1, total, false, uniqueTradeID: uniqueTradeId, ignoreAutoOT: keepOT)
             {
                 BatchTrades = pokemon,
             };

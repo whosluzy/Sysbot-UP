@@ -1,5 +1,6 @@
 using PKHeX.Core;
 using System;
+using System.Linq;
 
 namespace SysBot.Pokemon.Store;
 
@@ -35,12 +36,18 @@ public static class StorePokemonBuilder<T> where T : PKM, new()
         // Multi-line sets are parsed the same way the Discord front-end does.
         // (ShowdownUtil.ConvertToShowdown is for single-line Twitch input and drops Shiny/Nature from multi-line text.)
         var text = setText.Replace("\r\n", "\n").Trim();
+        // "HOME: Yes": send the bundled HOME-ready file (Legendaries/Mythicals), never a generated one.
+        var home = WantsHome(text);
+        if (home)
+            text = string.Join('\n', text.Split('\n').Where(l => !l.Trim().StartsWith("HOME:", StringComparison.OrdinalIgnoreCase)));
         var set = new ShowdownSet(text);
         if (set.Species == 0)
         {
             error = "unknown species";
             return null;
         }
+        if (home)
+            return BuildHome(set, out error);
 
         // GetTemplate consumes the extra lines ALM understands (e.g. "Ball:"), so check for leftovers afterwards.
         var template = AutoLegalityWrapper.GetTemplate(set);
@@ -156,6 +163,40 @@ public static class StorePokemonBuilder<T> where T : PKM, new()
             }
         }
         return pk;
+    }
+
+    /// <summary>The HOME-ready file for this species/form/shininess, unchanged. Fails (never generates) if there isn't one,
+    /// because the customer was promised a Pokémon that can go to HOME.</summary>
+    private static T? BuildHome(ShowdownSet set, out string error)
+    {
+        error = string.Empty;
+        var pk = StoreHomeFiles.Find<T>(set.Species, set.Form, set.Shiny);
+        if (pk == null)
+        {
+            error = "no HOME-ready file for this Pokémon";
+            return null;
+        }
+        if (!pk.CanBeTraded())
+        {
+            error = "blocked from trading";
+            return null;
+        }
+        if (!new LegalityAnalysis(pk).Valid)
+        {
+            error = "HOME-ready file is not legal";
+            return null;
+        }
+        return pk;
+    }
+
+    private static bool WantsHome(string text)
+    {
+        foreach (var raw in text.Split('\n'))
+        {
+            if (raw.Trim().Replace(" ", "").Equals("HOME:Yes", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
     }
 
     /// <summary>"Alpha: Yes" (what the store sends; Auto-Legality builds a real Alpha encounter from it) or the older
