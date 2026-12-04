@@ -254,8 +254,9 @@ public sealed class StoreBridge<T> where T : PKM, new()
                         {
                             await ValidateCatalogAsync(token).ConfigureAwait(false);
                         }
-                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        catch (Exception ex) when (!token.IsCancellationRequested)
                         {
+                            // Includes HTTP timeouts (TaskCanceledException): retry soon instead of in 6 hours.
                             nextValidation = DateTime.UtcNow.AddMinutes(10);
                             LogUtil.LogError($"Store catalog check failed (will retry in 10 min): {ex.Message}", "WebTrade");
                         }
@@ -339,10 +340,16 @@ public sealed class StoreBridge<T> where T : PKM, new()
     private async Task ValidateCatalogAsync(CancellationToken token)
     {
         var items = await _api.GetCatalogAsync(PkType, token).ConfigureAwait(false);
-        var results = await Task.Run(() => items.Select(i => BatchProblem(i.Sets.Count) is { } p
+        var all = await Task.Run(() => items.Select(i => BatchProblem(i.Sets.Count) is { } p
             ? new StoreValidationResult { Slug = i.Slug, Ok = false, Reason = p }
             : Validate(i)).ToList(), token).ConfigureAwait(false);
-        await _api.PostValidationAsync(results, token).ConfigureAwait(false);
+        // A build that only timed out or hit a passing error says nothing about the product: never hide it for that.
+        foreach (var r in all.Where(Inconclusive))
+            LogUtil.LogInfo($"Store product {r.Slug} check inconclusive ({r.Reason}); will retry next check.", "WebTrade");
+        var results = all.Where(r => !Inconclusive(r)).ToList();
+        // Small batches: one post of ~2,500 results can outlast the HTTP timeout.
+        foreach (var chunk in results.Chunk(250))
+            await _api.PostValidationAsync([.. chunk], token).ConfigureAwait(false);
         foreach (var r in results.Where(r => !r.Ok))
             LogUtil.LogError($"Store product '{r.Slug}' can't be built ({r.Reason}); it is hidden from sale.", "WebTrade");
         LogUtil.LogInfo($"Store catalog checked: {results.Count(r => r.Ok)}/{results.Count} products OK.", "WebTrade");

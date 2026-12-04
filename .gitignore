@@ -353,3 +353,8 @@ MigrationBackup/
 
 # Ionide (cross platform F# VS Code tools) working folder
 .ionide/
+
+# Local secrets / bot settings (store ApiKey, Discord token)
+.env
+.env.*
+config.json
