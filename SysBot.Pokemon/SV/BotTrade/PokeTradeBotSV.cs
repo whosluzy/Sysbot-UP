@@ -960,7 +960,7 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
             var toSend = tradesToProcess[currentTradeIndex];
 
             poke.TradeData = toSend;
-            poke.Notifier.UpdateBatchProgress(currentTradeIndex + 1, toSend, poke.UniqueTradeID);
+            poke.Notifier.UpdateBatchProgress(currentTradeIndex + 1 + poke.BatchOffset, toSend, poke.UniqueTradeID);
 
             if (currentTradeIndex == 0)
             {
@@ -1244,6 +1244,7 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
 
             BatchTracker.AddReceivedPokemon(originalTrainerID, received);
             completedTrades = currentTradeIndex + 1;
+            poke.BatchDelivered = completedTrades;
             Log($"Added received Pokémon {received.Species} (Checksum: {received.Checksum:X8}) to batch tracker for trainer {originalTrainerID} (Trade {completedTrades}/{totalBatchTrades})");
 
 
@@ -1693,7 +1694,7 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
             // Release the batch claim on failure
             BatchTracker.ReleaseBatch(detail.Trainer.ID, detail.UniqueTradeID);
 
-            if (result.ShouldAttemptRetry() && detail.Type != PokeTradeType.Random && !detail.IsRetry)
+            if (result.ShouldAttemptRetry() && detail.Type != PokeTradeType.Random && !detail.IsRetry && detail.TrimDeliveredForRetry() > 0)
             {
                 detail.IsRetry = true;
                 Hub.Queues.Enqueue(type, detail, Math.Min(priority, PokeTradePriorities.Tier2));
@@ -1701,10 +1702,13 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
             }
             else
             {
-                detail.SendNotification(this, $"Batch trade failed: {result}");
+                detail.SendNotification(this, detail.AllBatchDelivered ? "All your Pokémon were delivered." : $"Batch trade failed: {result}");
                 TradeProgressChanged?.Invoke(0);
 
-                detail.TradeCanceled(this, result);
+                if (detail.AllBatchDelivered)
+                    detail.TradeFinished(this, detail.TradeData); // everything was handed over before the failure
+                else
+                    detail.TradeCanceled(this, result);
                 await ExitTradeToPortal(false, token).ConfigureAwait(false);
             }
         }

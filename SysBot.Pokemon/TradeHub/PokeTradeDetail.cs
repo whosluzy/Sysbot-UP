@@ -52,6 +52,33 @@ namespace SysBot.Pokemon
         /// <summary> Indicates if the trade data is currently being traded. </summary>
         public bool IsProcessing;
 
+        /// <summary> Batch trades: how many Pokémon of <see cref="BatchTrades"/> were already handed over in this attempt. </summary>
+        public int BatchDelivered;
+
+        /// <summary> Batch trades: Pokémon delivered in earlier attempts and trimmed off the list (keeps progress numbering right). </summary>
+        public int BatchOffset;
+
+        /// <summary> Every Pokémon of the batch has been handed over (a failure after that point is not a failed trade). </summary>
+        public bool AllBatchDelivered => BatchTrades is { Count: > 0 } && BatchDelivered >= BatchTrades.Count;
+
+        /// <summary>
+        /// Before a batch trade is retried, drops the Pokémon already handed over so the retry only sends what is still
+        /// owed (otherwise a retry restarts at Pokémon 1 and delivers duplicates). Returns how many remain; 0 (list left
+        /// untouched) when everything was delivered.
+        /// </summary>
+        public int TrimDeliveredForRetry()
+        {
+            if (BatchTrades == null || BatchDelivered <= 0)
+                return BatchTrades?.Count ?? 1;
+            if (AllBatchDelivered)
+                return 0;
+            BatchTrades.RemoveRange(0, BatchDelivered);
+            BatchOffset += BatchDelivered;
+            BatchDelivered = 0;
+            TradeData = BatchTrades[0];
+            return BatchTrades.Count;
+        }
+
         public List<Pictocodes> LGPETradeCode;
 
         public readonly int BatchTradeNumber;

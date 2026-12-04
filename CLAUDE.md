@@ -61,6 +61,7 @@ Limit message: friendly orange embed with the Patreon upsell + 3-step guide. Pat
 | WinForms entry / window | `SysBot.Pokemon.WinForms/Main.cs` + `Main.Designer.cs` |
 | Update checker (points at this fork) | `SysBot.Pokemon.WinForms/UpdateChecker.cs` |
 | Version constant | `SysBot.Pokemon/Helpers/TradeBot.cs` |
+| Web store bridge (website orders → trade queue) | `SysBot.Pokemon.Store/` (read its README.md), settings in `SysBot.Pokemon/Settings/Integrations/StoreSettings.cs` |
 | Bot version label on embeds | `PokedexMasterBot {TradeBot.Version}` |
 
 ## Conventions

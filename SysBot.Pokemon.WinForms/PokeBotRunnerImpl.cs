@@ -23,6 +23,7 @@ public class PokeBotRunnerImpl<T> : PokeBotRunner<T> where T : PKM, new()
     protected override void AddIntegrations()
     {
         AddDiscordBot(Hub.Config.Discord.Token);
+        SysBot.Pokemon.Store.StoreBridge<T>.TryStart(Hub, this);
     }
 
     private void AddDiscordBot(string apiToken)

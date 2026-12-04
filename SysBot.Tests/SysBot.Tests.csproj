@@ -21,6 +21,7 @@
   <ItemGroup>
     <ProjectReference Include="..\SysBot.Base\SysBot.Base.csproj" />
     <ProjectReference Include="..\SysBot.Pokemon\SysBot.Pokemon.csproj" />
+    <ProjectReference Include="..\SysBot.Pokemon.Store\SysBot.Pokemon.Store.csproj" />
   </ItemGroup>
   <ItemGroup>
     <Reference Include="PKHeX.Core">

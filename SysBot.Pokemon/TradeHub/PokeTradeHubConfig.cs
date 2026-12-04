@@ -106,4 +106,8 @@ public sealed class PokeTradeHubConfig : BaseConfig
     [Category(Integration), Description("Settings for the Web Control Panel server.")]
     [TypeConverter(typeof(ExpandableObjectConverter))]
     public WebServerSettings WebServer { get; set; } = new();
+
+    [Category(Integration), Description("Settings for the web store: pulls paid orders from the store website and trades them.")]
+    [TypeConverter(typeof(ExpandableObjectConverter))]
+    public StoreSettings Store { get; set; } = new();
 }

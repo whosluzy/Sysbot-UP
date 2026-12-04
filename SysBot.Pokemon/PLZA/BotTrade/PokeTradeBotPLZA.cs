@@ -739,10 +739,15 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
 
     #region Trade Result Handling
 
+    /// <summary>Trades whose "canceled" notice was already sent where the failure happened (so it isn't sent twice).</summary>
+    private readonly HashSet<PokeTradeDetail<PA9>> _cancelNotified = [];
+
     private void HandleAbortedTrade(PokeTradeDetail<PA9> detail, PokeRoutineType type, uint priority, PokeTradeResult result)
     {
-        // Skip processing if we've already handled the notification (e.g., NoTrainerFound)
-        if (result == PokeTradeResult.NoTrainerFound)
+        // Skip only when the cancel was already reported at the failure site. Other "no trainer found" paths (partner
+        // left during the offer, never reached the trade box) must still report it, or the trade never ends for the
+        // requester (e.g. a web-store order stays "Trading now" until a watchdog releases it).
+        if (_cancelNotified.Remove(detail))
             return;
 
         detail.IsProcessing = false;
@@ -858,7 +863,7 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
             for (int i = 0; i < totalBatchTrades; i++)
             {
                 poke.TradeData = tradesToProcess[i];
-                poke.Notifier.UpdateBatchProgress(i + 1, poke.TradeData, poke.UniqueTradeID);
+                poke.Notifier.UpdateBatchProgress(i + 1 + poke.BatchOffset, poke.TradeData, poke.UniqueTradeID);
 
                 if (i > 0)
                 {
@@ -1009,6 +1014,7 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
                 UpdateCountsAndExport(poke, received, poke.TradeData);
 
                 completedTrades++;
+                poke.BatchDelivered = completedTrades;
 
                 // Log animation wait message after each successful trade except the last
                 if (i + 1 < totalBatchTrades)
@@ -1315,6 +1321,7 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
             poke.IsProcessing = false;
             poke.SendNotification(this, "No trading partner found. Canceling the trade.");
             poke.TradeCanceled(this, PokeTradeResult.NoTrainerFound);
+            _cancelNotified.Add(poke);
 
             await RecoverToOverworld(token).ConfigureAwait(false);
             return PokeTradeResult.NoTrainerFound;
@@ -1342,6 +1349,7 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
             {
                 Log("No trade partner found.");
                 SetTradeState(TradeState.Failed);
+                await RecoverToOverworld(token).ConfigureAwait(false);
                 return PokeTradeResult.NoTrainerFound;
             }
         }
@@ -1545,7 +1553,7 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
             // Release the batch claim on failure
             BatchTracker.ReleaseBatch(detail.Trainer.ID, detail.UniqueTradeID);
 
-            if (result.ShouldAttemptRetry() && detail.Type != PokeTradeType.Random && !detail.IsRetry)
+            if (result.ShouldAttemptRetry() && detail.Type != PokeTradeType.Random && !detail.IsRetry && detail.TrimDeliveredForRetry() > 0)
             {
                 detail.IsRetry = true;
                 Hub.Queues.Enqueue(type, detail, Math.Min(priority, PokeTradePriorities.Tier2));
@@ -1553,8 +1561,11 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
             }
             else
             {
-                detail.SendNotification(this, $"Batch trade failed: {result}");
-                detail.TradeCanceled(this, result);
+                detail.SendNotification(this, detail.AllBatchDelivered ? "All your Pokémon were delivered." : $"Batch trade failed: {result}");
+                if (detail.AllBatchDelivered)
+                    detail.TradeFinished(this, detail.TradeData); // everything was handed over before the failure
+                else
+                    detail.TradeCanceled(this, result);
                 await ExitTradeToOverworld(false, token).ConfigureAwait(false);
             }
         }

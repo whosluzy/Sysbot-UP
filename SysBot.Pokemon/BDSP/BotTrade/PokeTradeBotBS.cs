@@ -1139,9 +1139,13 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
 
         Log("Trying to get out of the Union Room.");
         TradeProgressChanged?.Invoke(100);
-        // Now get out of the Union Room.
+        // Now get out of the Union Room. The trade is already done and reported: a stuck exit must not turn into a
+        // retry (that would re-queue and trade it a second time). The next trade starts by leaving the room anyway.
         if (!await EnsureOutsideOfUnionRoom(token).ConfigureAwait(false))
-            return PokeTradeResult.RecoverReturnOverworld;
+        {
+            Log("Couldn't leave the Union Room after a finished trade; the next trade will recover first.");
+            return PokeTradeResult.Success;
+        }
 
         // Sometimes they offered another mon, so store that immediately upon leaving Union Room.
         lastOffered = await SwitchConnection.ReadBytesAbsoluteAsync(LinkTradePokemonOffset, 8, token).ConfigureAwait(false);
@@ -1267,7 +1271,7 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
             var toSend = tradesToProcess[currentTradeIndex];
 
             poke.TradeData = toSend;
-            poke.Notifier.UpdateBatchProgress(currentTradeIndex + 1, toSend, poke.UniqueTradeID);
+            poke.Notifier.UpdateBatchProgress(currentTradeIndex + 1 + poke.BatchOffset, toSend, poke.UniqueTradeID);
 
             if (currentTradeIndex == 0)
             {
@@ -1498,6 +1502,7 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
 
             BatchTracker.AddReceivedPokemon(originalTrainerID, received);
             completedTrades = currentTradeIndex + 1;
+            poke.BatchDelivered = completedTrades;
             Log($"Added received Pokémon {received.Species} (Checksum: {received.Checksum:X8}) to batch tracker for trainer {originalTrainerID} (Trade {completedTrades}/{totalBatchTrades})");
 
             if (completedTrades == totalBatchTrades)
@@ -1572,7 +1577,7 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
             // Release the batch claim on failure
             BatchTracker.ReleaseBatch(detail.Trainer.ID, detail.UniqueTradeID);
 
-            if (result.ShouldAttemptRetry() && detail.Type != PokeTradeType.Random && !detail.IsRetry)
+            if (result.ShouldAttemptRetry() && detail.Type != PokeTradeType.Random && !detail.IsRetry && detail.TrimDeliveredForRetry() > 0)
             {
                 detail.IsRetry = true;
                 Hub.Queues.Enqueue(type, detail, Math.Min(priority, PokeTradePriorities.Tier2));
@@ -1580,10 +1585,13 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
             }
             else
             {
-                detail.SendNotification(this, $"Batch trade failed: {result}");
+                detail.SendNotification(this, detail.AllBatchDelivered ? "All your Pokémon were delivered." : $"Batch trade failed: {result}");
                 TradeProgressChanged?.Invoke(0);
 
-                detail.TradeCanceled(this, result);
+                if (detail.AllBatchDelivered)
+                    detail.TradeFinished(this, detail.TradeData); // everything was handed over before the failure
+                else
+                    detail.TradeCanceled(this, result);
                 await EnsureOutsideOfUnionRoom(token).ConfigureAwait(false);
             }
         }

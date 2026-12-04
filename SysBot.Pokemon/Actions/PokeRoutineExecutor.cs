@@ -167,7 +167,10 @@ public abstract class PokeRoutineExecutor<T>(IConsoleBotManaged<IConsoleConnecti
 
             // Allows setting a cooldown for repeat trades. If the same user is encountered within the cooldown period for the same trade type, the user is warned and the trade will be ignored.
             var cd = AbuseSettings.TradeCooldown; // Time they must wait before trading again.
-            if (cd != 0 && TimeSpan.FromMinutes(cd) > delta)
+            // Website store orders are paid and count as premium: no trade cooldown. Store customers get queue IDs with
+            // the top 4 bits set (StoreBridge.StoreUserIdMask), which Discord / Twitch IDs never have.
+            var isStoreOrder = (user.ID & 0xF000_0000_0000_0000UL) == 0xF000_0000_0000_0000UL;
+            if (cd != 0 && !isStoreOrder && TimeSpan.FromMinutes(cd) > delta)
             {
                 Log($"Found {user.TrainerName} ignoring the {cd} minute trade cooldown. Last encountered {delta.TotalMinutes:F1} minutes ago.");
                 return PokeTradeResult.SuspiciousActivity;

@@ -85,6 +85,7 @@
     <ProjectReference Include="..\SysBot.Pokemon.YouTube\SysBot.Pokemon.YouTube.csproj" />
     <ProjectReference Include="..\SysBot.Pokemon\SysBot.Pokemon.csproj" />
     <ProjectReference Include="..\SysBot.Pokemon.Z3\SysBot.Pokemon.Z3.csproj" />
+    <ProjectReference Include="..\SysBot.Pokemon.Store\SysBot.Pokemon.Store.csproj" />
   </ItemGroup>
   
   <ItemGroup>

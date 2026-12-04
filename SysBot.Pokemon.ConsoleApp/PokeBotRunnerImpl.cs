@@ -23,6 +23,7 @@ public class PokeBotRunnerImpl<T> : PokeBotRunner<T> where T : PKM, new()
     {
         AddDiscordBot(Hub.Config.Discord);
         AddTwitchBot(Hub.Config.Twitch);
+        SysBot.Pokemon.Store.StoreBridge<T>.TryStart(Hub, this);
     }
 
     private void AddDiscordBot(DiscordSettings config)
