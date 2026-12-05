@@ -425,7 +425,7 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
             }
             try
             {
-                if (await IsConnectedOnline(ConnectedOffset, token).ConfigureAwait(false))
+                if (await IsOnlineNow(token).ConfigureAwait(false))
                 {
                     Log("Connection established successfully.");
 
@@ -858,8 +858,37 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
         BoxStartOffset = await SwitchConnection.PointerAll(Offsets.BoxStartPokemonPointer, token).ConfigureAwait(false);
         OverworldOffset = await SwitchConnection.PointerAll(Offsets.OverworldPointer, token).ConfigureAwait(false);
         PortalOffset = await SwitchConnection.PointerAll(Offsets.PortalBoxStatusPointer, token).ConfigureAwait(false);
+        // Only the starting value: IsOnlineNow looks the online flag up again before every check.
         ConnectedOffset = await SwitchConnection.PointerAll(Offsets.IsConnectedPointer, token).ConfigureAwait(false);
         TradePartnerNIDOffset = await SwitchConnection.PointerAll(Offsets.LinkTradePartnerNIDPointer, token).ConfigureAwait(false);
+    }
+
+    // Reads the game's online flag, looking its address up again first. The address cached at startup is not trusted:
+    // if the game moves that data (for example after a disconnect), the old address can keep saying "online" while the
+    // game is offline, and the bot keeps searching for partners it can never find. Costs one extra pointer read.
+    private async Task<bool> IsOnlineNow(CancellationToken token)
+    {
+        try
+        {
+            var current = await SwitchConnection.PointerAll(Offsets.IsConnectedPointer, token).ConfigureAwait(false);
+            if (current == 0)
+            {
+                // The game has no online status data right now, so it can't be online.
+                Log("Could not find the game's online status. Treating the game as offline.");
+                return false;
+            }
+            if (current != ConnectedOffset)
+            {
+                Log($"The game's online status moved in memory (0x{ConnectedOffset:X} -> 0x{current:X}). Using the new address.");
+                ConnectedOffset = current;
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Same as before this check existed: fall back to the address found at startup.
+            Log($"Could not look up the game's online status again ({ex.Message}). Using the last known address.");
+        }
+        return await IsConnectedOnline(ConnectedOffset, token).ConfigureAwait(false);
     }
 
     private async Task InnerLoop(SAV9SV sav, CancellationToken token)
@@ -1384,13 +1413,17 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
             // After multiple trades, the socket may be disconnected even if game state shows connected
             // This prevents the "assume connection persists" issue that causes socket read failures
             bool socketAlive = SwitchConnection.Connected;
-            bool gameConnected = socketAlive && await IsConnectedOnline(ConnectedOffset, token).ConfigureAwait(false);
+            bool gameConnected = socketAlive && await IsOnlineNow(token).ConfigureAwait(false);
 
             if (!gameConnected)
             {
                 if (!socketAlive)
                 {
                     Log("Socket connection lost between trades, forcing reconnection...");
+                }
+                else
+                {
+                    Log("The game is offline. Reconnecting to the internet before this trade.");
                 }
 
                 await RecoverToOverworld(token).ConfigureAwait(false);
