@@ -18,6 +18,10 @@ public sealed class StoreOrder
 
     /// <summary>The Pokémon to hand over, as Showdown sets stored on the product (customers never type these).</summary>
     public List<string> Sets { get; set; } = [];
+
+    /// <summary>The owner's admin order or one of the store's test robots' orders: nobody may come to the Switch for it,
+    /// so its "couldn't find you" never counts toward rebooting the Switch (older stores don't send it: false).</summary>
+    public bool Test { get; set; }
 }
 
 /// <summary>A product from /api/bot/catalog.</summary>

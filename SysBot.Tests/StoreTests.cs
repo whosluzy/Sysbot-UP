@@ -652,6 +652,18 @@ public class StoreDispatchTests
         withOrder.Order!.OrderId.Should().Be("o3");
     }
 
+    [Fact]
+    public void TestOrdersAreMarkedAndRealCustomersAreNot()
+    {
+        // The store marks its test robots' orders: their misses must not count toward the Switch restart.
+        var test = StoreApiClient.ParseClaimReply("{\"order\":{\"orderId\":\"o4\",\"attempt\":\"a4\",\"sets\":[\"Eevee\"],\"test\":true},\"release\":[],\"paused\":false}");
+        test.Order!.Test.Should().BeTrue();
+        var real = StoreApiClient.ParseClaimReply("{\"order\":{\"orderId\":\"o5\",\"attempt\":\"a5\",\"sets\":[\"Eevee\"],\"test\":false},\"release\":[],\"paused\":false}");
+        real.Order!.Test.Should().BeFalse();
+        // Stores from before the flag don't send it: a real customer.
+        StoreApiClient.ParseClaimReply("{\"orderId\":\"o6\",\"attempt\":\"a6\",\"sets\":[\"Eevee\"]}").Order!.Test.Should().BeFalse();
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("null")]
@@ -686,4 +698,182 @@ public class StoreDispatchTests
     [Fact]
     public void ReleasedIsAFinalEventThatSurvivesRestarts()
         => new StoreOrderEvent { Status = "released" }.IsFinal.Should().BeTrue();
+}
+
+/// <summary>The automatic reboot of a Switch that keeps missing website customers (website orders only).</summary>
+public class StoreSwitchRebootTests
+{
+    private static readonly SwitchRebootTimings Fast = new(TimeSpan.FromMilliseconds(5), TimeSpan.FromMilliseconds(300), TimeSpan.FromMilliseconds(300), TimeSpan.FromMilliseconds(80));
+
+    /// <summary>A Switch's panel: Idle takes effect after a few checks, and so does Stop (like the real program).</summary>
+    private sealed class FakePanel : ISwitchPanel
+    {
+        public readonly List<string> Calls = [];
+        public int ChecksUntilIdle = 3;
+        public int ChecksUntilStopped = 3;
+        public int StoppedBySomeoneAtCheck = int.MaxValue;
+        public DateTime StoppedAt;
+        public DateTime RebootedAt;
+        private bool _running = true;
+        private bool _stopping;
+        private int _idleChecks;
+        private int _stopChecks;
+
+        public string Name => "SCVI-1";
+        public bool IsRunning { get { Tick(); return _running; } }
+        public bool IsStopping { get { Tick(); return _stopping; } }
+
+        public bool IsIdle
+        {
+            get
+            {
+                if (++_idleChecks >= StoppedBySomeoneAtCheck)
+                    _running = false; // the owner pressed Stop meanwhile
+                return _idleChecks >= ChecksUntilIdle;
+            }
+        }
+
+        private void Tick()
+        {
+            if (_stopping && ++_stopChecks >= ChecksUntilStopped)
+                _stopping = _running = false;
+        }
+
+        public bool Idle() { Calls.Add("Idle"); return _running; }
+        public void Stop() { Calls.Add("Stop"); StoppedAt = DateTime.UtcNow; _stopping = true; }
+        public void Reboot() { Calls.Add("Reboot"); RebootedAt = DateTime.UtcNow; _running = true; }
+        public void TradeAgain() => Calls.Add("TradeAgain");
+        public void HoldRecovery(bool hold) => Calls.Add(hold ? "Hold" : "Release");
+    }
+
+    [Fact]
+    public void SevenByDefault() => new StoreSettings().RebootAfterNoShows.Should().Be(7);
+
+    [Fact]
+    public void EachSwitchCountsOnItsOwnAndRebootsAtTheLimit()
+    {
+        var r = new StoreSwitchReboot();
+        object a = new(), b = new();
+        for (var i = 1; i < 7; i++)
+        {
+            r.CountNoShow(a, 7, out var due).Should().Be(i);
+            due.Should().BeFalse();
+        }
+        r.CountNoShow(b, 7, out var bDue).Should().Be(1); // another Switch keeps its own count
+        bDue.Should().BeFalse();
+        r.CountNoShow(a, 7, out var aDue).Should().Be(7);
+        aDue.Should().BeTrue();
+    }
+
+    [Fact]
+    public void NothingCountsWhileItRebootsThenItStartsOver()
+    {
+        var r = new StoreSwitchReboot();
+        object a = new();
+        for (var i = 0; i < 6; i++)
+            r.CountNoShow(a, 7, out _);
+        r.CountNoShow(a, 7, out var due).Should().Be(7);
+        due.Should().BeTrue();
+        r.CountNoShow(a, 7, out due).Should().Be(0); // rebooting: a second reboot never starts
+        due.Should().BeFalse();
+        r.Done(a);
+        r.CountNoShow(a, 7, out due).Should().Be(1);
+        due.Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void ZeroMeansNever(int limit)
+    {
+        var r = new StoreSwitchReboot();
+        object a = new();
+        for (var i = 0; i < 50; i++)
+        {
+            r.CountNoShow(a, limit, out var due);
+            due.Should().BeFalse();
+        }
+    }
+
+    [Fact]
+    public async Task WaitsForTheTradeToEndThenStopsPausesAndReboots()
+    {
+        var sw = new FakePanel();
+        var logs = new List<string>();
+        (await StoreSwitchReboot.RebootAsync(sw, logs.Add, Fast)).Should().BeTrue();
+        sw.Calls.Should().Equal("Hold", "Stop", "TradeAgain", "Reboot", "Release");
+        // The REBOOT button's pause between stopping and rebooting (a little slack for the clock).
+        (sw.RebootedAt - sw.StoppedAt).Should().BeGreaterThanOrEqualTo(Fast.PauseAfterStop - TimeSpan.FromMilliseconds(20));
+        logs.Should().ContainSingle().Which.Should().Contain("Rebooting SCVI-1");
+    }
+
+    [Fact]
+    public async Task IfSomeoneStopsTheBotFirstItIsLeftToThem()
+    {
+        var sw = new FakePanel { ChecksUntilIdle = int.MaxValue, StoppedBySomeoneAtCheck = 2 };
+        var logs = new List<string>();
+        (await StoreSwitchReboot.RebootAsync(sw, logs.Add, Fast)).Should().BeFalse();
+        sw.Calls.Should().Equal("TradeAgain"); // not left set to Idle; never stopped or rebooted by the bridge
+        logs.Should().ContainSingle().Which.Should().Contain("Reboot skipped");
+    }
+
+    [Fact]
+    public async Task ABotThatStaysBusyIsRebootedAfterTheWait()
+    {
+        var sw = new FakePanel { ChecksUntilIdle = int.MaxValue };
+        var logs = new List<string>();
+        (await StoreSwitchReboot.RebootAsync(sw, logs.Add, Fast)).Should().BeTrue();
+        sw.Calls.Should().Equal("Hold", "Stop", "TradeAgain", "Reboot", "Release");
+        logs[0].Should().Contain("still busy");
+    }
+
+    [Fact]
+    public async Task ABotThatWontStopIsNotRebooted()
+    {
+        var sw = new FakePanel { ChecksUntilStopped = int.MaxValue };
+        var logs = new List<string>();
+        (await StoreSwitchReboot.RebootAsync(sw, logs.Add, Fast)).Should().BeFalse();
+        sw.Calls.Should().Equal("Hold", "Stop", "TradeAgain", "Release");
+        logs.Should().ContainSingle().Which.Should().Contain("didn't stop in time");
+    }
+
+    [Fact]
+    public void ANoShowIsReportedOnceAndAfterTheCustomerWasTold()
+    {
+        var events = new List<StoreOrderEvent>();
+        var n = new StoreTradeNotifier<PK9>((_, ev) => events.Add(ev), "o1", 1);
+        var seen = new List<string>();
+        n.OnNoShow = _ => seen.Add(events.LastOrDefault()?.Status ?? "nothing yet");
+        n.TradeCanceled(null!, null!, PokeTradeResult.NoTrainerFound);
+        n.TradeCanceled(null!, null!, PokeTradeResult.NoTrainerFound); // some trade bots report it twice
+        seen.Should().Equal("canceled");
+        // The website recognises a no-show by this exact text (NO_SHOW_TEXT in the store's dispatch.ts).
+        events.Should().ContainSingle().Which.Message.Should().Be("We couldn't find you in Link Trade in time.");
+    }
+
+    [Theory]
+    [InlineData(PokeTradeResult.TrainerTooSlow)]
+    [InlineData(PokeTradeResult.TrainerLeft)]
+    [InlineData(PokeTradeResult.TrainerOfferCanceledQuick)]
+    [InlineData(PokeTradeResult.UserCanceled)]
+    [InlineData(PokeTradeResult.ExceptionInternal)]
+    public void OtherEndingsAreNotNoShows(PokeTradeResult result)
+    {
+        var n = new StoreTradeNotifier<PK9>((_, _) => { }, "o1", 1);
+        var noShows = 0;
+        n.OnNoShow = _ => noShows++;
+        n.TradeCanceled(null!, null!, result);
+        noShows.Should().Be(0);
+    }
+
+    [Fact]
+    public void AnOrderTheStoreTookBackIsNotANoShow()
+    {
+        var n = new StoreTradeNotifier<PK9>((_, _) => { }, "o1", 1);
+        var noShows = 0;
+        n.OnNoShow = _ => noShows++;
+        n.Abandon();
+        n.TradeCanceled(null!, null!, PokeTradeResult.NoTrainerFound);
+        noShows.Should().Be(0);
+    }
 }

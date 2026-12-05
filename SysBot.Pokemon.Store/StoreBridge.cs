@@ -49,6 +49,7 @@ public sealed class StoreBridge<T> where T : PKM, new()
     private readonly StoreApiClient _api;
     private readonly StoreEventSender _events;
     private readonly ConcurrentDictionary<string, ActiveOrder> _active = new();
+    private readonly StoreSwitchReboot _reboots = new();
 
     private sealed class ActiveOrder(ulong userId, int uniqueTradeId, PokeRoutineType routine, StoreTradeNotifier<T> notifier, PokeTradeDetail<T> detail, TradeEntry<T> entry)
     {
@@ -584,6 +585,71 @@ public sealed class StoreBridge<T> where T : PKM, new()
         return (single, batch); // Discord's Allow Batch Trades doesn't apply to paid website orders
     }
 
+    /// <summary>
+    /// A trade bot couldn't find a real website customer in Link Trade (called from its trade, right after the cancel
+    /// was reported). After StoreSettings.RebootAfterNoShows of them since its last automatic reboot, that Switch is
+    /// rebooted with its own panel buttons: Idle now (it finishes this trade and takes no new one), then Reboot.
+    /// </summary>
+    private void NoShow(PokeRoutineExecutor<T> bot)
+    {
+        var limit = _settings.RebootAfterNoShows;
+        if (limit <= 0)
+            return;
+        var name = bot.Connection.Name;
+        var count = _reboots.CountNoShow(bot, limit, out var rebootNow);
+        if (!rebootNow)
+        {
+            if (count > 0)
+                LogUtil.LogInfo($"Store: {name} couldn't find a website customer ({count} of {limit} before an automatic reboot).", "WebTrade");
+            return;
+        }
+
+        var panel = PanelFor(bot);
+        if (panel == null || !panel.Idle())
+        {
+            _reboots.Done(bot);
+            LogUtil.LogError($"Store: {name} couldn't find {limit} website customers, but it can't be rebooted automatically right now (stopped, set to Idle, or not in this program's bot list). Reboot it from its panel if it keeps missing customers.", "WebTrade");
+            return;
+        }
+        LogUtil.LogInfo($"Store: {name} couldn't find {limit} website customers since its last automatic reboot. It finishes this trade, then reboots (the same as its Reboot button). Other Switches keep trading.", "WebTrade");
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await StoreSwitchReboot.RebootAsync(panel, m => LogUtil.LogInfo($"Store: {m}", "WebTrade")).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                LogUtil.LogError($"Store: the automatic reboot of {name} failed ({ex.Message}). Check it on its panel.", "WebTrade");
+            }
+            finally
+            {
+                _reboots.Done(bot);
+            }
+        });
+    }
+
+    /// <summary>The panel controls of the program's bot that is this trade bot, or null if it isn't in the bot list.</summary>
+    private BotSourcePanel? PanelFor(PokeRoutineExecutor<T> bot)
+    {
+        if (_runner == null)
+            return null;
+        BotSource<PokeBotState>[] bots;
+        try
+        {
+            bots = [.. _runner.Bots]; // the UI can add or remove bots at any time
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
+        var source = Array.Find(bots, b => ReferenceEquals(b.Bot, bot));
+        if (source == null)
+            return null;
+        var recovery = (_runner as RecoverableBotRunner<PokeBotState>)?.RecoveryService;
+        return new BotSourcePanel(source, recovery, bot.Config.CurrentRoutineType);
+    }
+
     /// <summary>Routines of the trade bots that are running and not paused right now (stopped bots keep their old routine).</summary>
     private List<PokeRoutineType> ActiveTradeRoutines()
     {
@@ -736,6 +802,9 @@ public sealed class StoreBridge<T> where T : PKM, new()
                 BatchTrades = pokemon,
             };
         }
+        // A Switch that keeps missing real website customers gets rebooted (admin and test orders never count).
+        if (!order.Test)
+            notifier.OnNoShow = NoShow;
 
         var entry = new TradeEntry<T>(detail, userId, routine, name, uniqueTradeId);
 

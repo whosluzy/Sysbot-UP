@@ -40,6 +40,10 @@ public sealed class StoreTradeNotifier<T> : IPokeTradeNotifier<T> where T : PKM,
     /// <summary>Raised once the order is over (finished or canceled) so the bridge stops tracking it.</summary>
     public Action? OnClosed { get; set; }
 
+    /// <summary>Raised (after the cancel is reported) when the trade bot couldn't find this customer in Link Trade.
+    /// Gets the trade bot that looked. The bridge sets it for real customers' orders only.</summary>
+    public Action<PokeRoutineExecutor<T>>? OnNoShow { get; set; }
+
     /// <summary>True once the trade bot has started on this order.</summary>
     public bool Started { get; private set; }
 
@@ -163,7 +167,9 @@ public sealed class StoreTradeNotifier<T> : IPokeTradeNotifier<T> where T : PKM,
     {
         Touch();
         OnFinish?.Invoke(routine);
-        Cancel(Describe(msg));
+        // Only the call that actually ends the order counts (some trade bots report a no-show twice).
+        if (Close(Describe(msg)) && msg == PokeTradeResult.NoTrainerFound)
+            OnNoShow?.Invoke(routine);
     }
 
     /// <summary>
@@ -189,10 +195,13 @@ public sealed class StoreTradeNotifier<T> : IPokeTradeNotifier<T> where T : PKM,
     public bool IsMissed => _missed != 0;
 
     /// <summary>Ends the order as missed/canceled. The customer presses "I'm ready" on the website to try again.</summary>
-    public void Cancel(string reason)
+    public void Cancel(string reason) => Close(reason);
+
+    /// <summary>Ends the order as canceled. False if it had already ended (nothing reported).</summary>
+    private bool Close(string reason)
     {
         if (Interlocked.Exchange(ref _closed, 1) != 0)
-            return;
+            return false;
         Report(new StoreOrderEvent
         {
             Status = "canceled",
@@ -201,6 +210,7 @@ public sealed class StoreTradeNotifier<T> : IPokeTradeNotifier<T> where T : PKM,
             Total = _total,
         });
         OnClosed?.Invoke();
+        return true;
     }
 
     /// <summary>Plain-language reason for the customer.</summary>
