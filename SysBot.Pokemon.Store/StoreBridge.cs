@@ -21,6 +21,21 @@ public sealed class StoreBridge<T> where T : PKM, new()
     /// <summary>How long an order may be missing from the queue before it's treated as removed (e.g. queue cleared).</summary>
     private static readonly TimeSpan MissingGrace = TimeSpan.FromSeconds(20);
 
+    /// <summary>A trade that already started is only treated as gone once it has also been silent this long. A Switch
+    /// that starts up clears the "in progress" flag of every trade in this program (CleanStuckTrades), so a trade
+    /// running on another Switch can look gone for a moment while it is still going; a live trade reports every
+    /// step well within this time (finished, failed or hung ones are still caught: here, or by HungTradeMinutes).</summary>
+    private static readonly TimeSpan StartedQuietGrace = TimeSpan.FromMinutes(3);
+
+    /// <summary>Order checks build for at most this long per poll, then the bot checks in with the store before it
+    /// builds the rest, so a batch of slow builds never looks like a lost connection on either side.</summary>
+    private static readonly TimeSpan VerifyBudget = TimeSpan.FromSeconds(20);
+
+    /// <summary>One store build at a time in this program. The catalog check runs beside the poll loop, and two builds
+    /// at once can trip each other up in the legality helper (its shiny retry gives up when another build holds it
+    /// for 200 ms, which turns a shiny that can be made into "not legal"). Discord requests aren't covered by this.</summary>
+    private static readonly SemaphoreSlim BuildGate = new(1, 1);
+
     /// <summary>How often the bridge re-checks the bot settings that affect store orders (and logs problems).</summary>
     private static readonly TimeSpan SettingsCheckEvery = TimeSpan.FromMinutes(30);
 
@@ -363,17 +378,34 @@ public sealed class StoreBridge<T> where T : PKM, new()
     private static bool Inconclusive(StoreValidationResult r) =>
         !r.Ok && r.Reason is { } why && (why.Contains("timed out", StringComparison.OrdinalIgnoreCase) || why.Contains("error:", StringComparison.OrdinalIgnoreCase));
 
+    /// <summary>Orders the store handed out for checking that aren't built yet (it doesn't offer them again meanwhile).</summary>
+    private readonly Queue<StoreCatalogItem> _toVerify = new();
+
     private async Task VerifyPaidOrdersAsync(CancellationToken token)
     {
-        if (DateTime.UtcNow < _nextVerify)
-            return;
-        _nextVerify = DateTime.UtcNow + VerifyEvery;
-        var items = await _api.GetOrdersToVerifyAsync(PkType, token).ConfigureAwait(false);
-        if (items.Count == 0)
-            return;
-        var all = await Task.Run(() => items.Select(i => BatchProblem(i.Sets.Count) is { } p
-            ? new StoreValidationResult { Slug = i.Slug, Ok = false, Reason = p }
-            : Validate(i)).ToList(), token).ConfigureAwait(false);
+        if (_toVerify.Count == 0)
+        {
+            if (DateTime.UtcNow < _nextVerify)
+                return;
+            _nextVerify = DateTime.UtcNow + VerifyEvery;
+            foreach (var item in await _api.GetOrdersToVerifyAsync(PkType, token).ConfigureAwait(false))
+                _toVerify.Enqueue(item);
+            if (_toVerify.Count == 0)
+                return;
+        }
+        // Build until the budget is used up (always at least one), then the poll loop checks in with the store before
+        // the rest are built on the next polls. Only this loop touches the backlog, one step at a time.
+        var all = await Task.Run(() =>
+        {
+            var started = DateTime.UtcNow;
+            var built = new List<StoreValidationResult>();
+            while (_toVerify.Count > 0 && (built.Count == 0 || DateTime.UtcNow - started < VerifyBudget))
+            {
+                var i = _toVerify.Dequeue();
+                built.Add(BatchProblem(i.Sets.Count) is { } p ? new StoreValidationResult { Slug = i.Slug, Ok = false, Reason = p } : Validate(i));
+            }
+            return built;
+        }, token).ConfigureAwait(false);
         foreach (var r in all.Where(Inconclusive))
             LogUtil.LogInfo($"Store order {r.Slug} check inconclusive ({r.Reason}); will retry.", "WebTrade");
         var results = all.Where(r => !Inconclusive(r)).ToList();
@@ -394,10 +426,24 @@ public sealed class StoreBridge<T> where T : PKM, new()
         string? reason = item.Sets.Count == 0 ? "no sets" : null;
         for (int i = 0; reason == null && i < item.Sets.Count; i++)
         {
-            if (StorePokemonBuilder<T>.Build(item.Sets[i], out var error) == null)
+            if (BuildOne(item.Sets[i], out var error) == null)
                 reason = item.Sets.Count == 1 ? error : $"Pokémon {i + 1}: {error}";
         }
         return new StoreValidationResult { Slug = item.Slug, Ok = reason == null, Reason = reason };
+    }
+
+    /// <summary>Builds one set, one store build at a time (see <see cref="BuildGate"/>).</summary>
+    private static T? BuildOne(string setText, out string error)
+    {
+        BuildGate.Wait();
+        try
+        {
+            return StorePokemonBuilder<T>.Build(setText, out error);
+        }
+        finally
+        {
+            BuildGate.Release();
+        }
     }
 
     /// <summary>Most Pokémon one trade session can hand over (a full party).</summary>
@@ -586,7 +632,8 @@ public sealed class StoreBridge<T> where T : PKM, new()
         catch (Exception ex)
         {
             LogUtil.LogError($"Store order {order.OrderId} hit an error: {ex}", "WebTrade");
-            Report(order.OrderId, new StoreOrderEvent { Status = "requeue", Message = "Hit a snag preparing your order. Trying again shortly." });
+            // Tagged with its attempt, so a late one can't send a newer attempt of the order back in line.
+            Report(order.OrderId, new StoreOrderEvent { Status = "requeue", Attempt = order.Attempt, Message = "Hit a snag preparing your order. Trying again shortly." });
         }
     }
 
@@ -651,7 +698,7 @@ public sealed class StoreBridge<T> where T : PKM, new()
         var pokemon = new List<T>(total);
         foreach (var setText in order.Sets)
         {
-            var pk = StorePokemonBuilder<T>.Build(setText, out var error);
+            var pk = BuildOne(setText, out var error);
             if (pk == null)
             {
                 LogUtil.LogError($"Store order {order.OrderId}: could not build set:\n{setText}\nReason: {error}", "WebTrade");
@@ -768,6 +815,12 @@ public sealed class StoreBridge<T> where T : PKM, new()
             var pos = Info.CheckPosition(a.UserId, a.UniqueTradeId, a.Routine);
             if (!pos.InQueue && !IsPresent(a))
             {
+                if (a.Notifier.Started && DateTime.UtcNow - a.Notifier.LastActivity < StartedQuietGrace)
+                {
+                    // Started and still reporting: maybe trading on another Switch whose flag a start-up just cleared.
+                    a.MissingSince = null;
+                    continue;
+                }
                 a.MissingSince ??= DateTime.UtcNow;
                 if (DateTime.UtcNow - a.MissingSince > MissingGrace)
                 {
