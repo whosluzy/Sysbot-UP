@@ -44,6 +44,10 @@ public sealed class StoreTradeNotifier<T> : IPokeTradeNotifier<T> where T : PKM,
     /// Gets the trade bot that looked. The bridge sets it for real customers' orders only.</summary>
     public Action<PokeRoutineExecutor<T>>? OnNoShow { get; set; }
 
+    /// <summary>Raised when the trade bot delivered this order: it found the customer, so its Switch works. Gets the
+    /// trade bot that traded.</summary>
+    public Action<PokeRoutineExecutor<T>>? OnDelivered { get; set; }
+
     /// <summary>True once the trade bot has started on this order.</summary>
     public bool Started { get; private set; }
 
@@ -150,6 +154,7 @@ public sealed class StoreTradeNotifier<T> : IPokeTradeNotifier<T> where T : PKM,
         // Batches call TradeFinished once, after the whole batch (see the batch loops in each game's trade bot).
         OnFinish?.Invoke(routine);
         Finished = true; // even if the order was abandoned meanwhile: it was delivered, never trade it again
+        OnDelivered?.Invoke(routine);
         if (Interlocked.Exchange(ref _closed, 1) != 0)
             return;
         _delivered = _total;

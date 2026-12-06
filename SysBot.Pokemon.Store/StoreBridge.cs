@@ -587,8 +587,9 @@ public sealed class StoreBridge<T> where T : PKM, new()
 
     /// <summary>
     /// A trade bot couldn't find a real website customer in Link Trade (called from its trade, right after the cancel
-    /// was reported). After StoreSettings.RebootAfterNoShows of them since its last automatic reboot, that Switch is
-    /// rebooted with its own panel buttons: Idle now (it finishes this trade and takes no new one), then Reboot.
+    /// was reported). After StoreSettings.RebootAfterNoShows of them in a row (a delivered order starts the count over),
+    /// that Switch is rebooted with its own panel buttons: Idle now (it finishes this trade and takes no new one), then
+    /// Reboot.
     /// </summary>
     private void NoShow(PokeRoutineExecutor<T> bot)
     {
@@ -600,7 +601,7 @@ public sealed class StoreBridge<T> where T : PKM, new()
         if (!rebootNow)
         {
             if (count > 0)
-                LogUtil.LogInfo($"Store: {name} couldn't find a website customer ({count} of {limit} before an automatic reboot).", "WebTrade");
+                LogUtil.LogInfo($"Store: {name} couldn't find a website customer ({count} in a row; it reboots automatically at {limit}).", "WebTrade");
             return;
         }
 
@@ -608,10 +609,10 @@ public sealed class StoreBridge<T> where T : PKM, new()
         if (panel == null || !panel.Idle())
         {
             _reboots.Done(bot);
-            LogUtil.LogError($"Store: {name} couldn't find {limit} website customers, but it can't be rebooted automatically right now (stopped, set to Idle, or not in this program's bot list). Reboot it from its panel if it keeps missing customers.", "WebTrade");
+            LogUtil.LogError($"Store: {name} couldn't find {limit} website customers in a row, but it can't be rebooted automatically right now (stopped, set to Idle, or not in this program's bot list). Reboot it from its panel if it keeps missing customers.", "WebTrade");
             return;
         }
-        LogUtil.LogInfo($"Store: {name} couldn't find {limit} website customers since its last automatic reboot. It finishes this trade, then reboots (the same as its Reboot button). Other Switches keep trading.", "WebTrade");
+        LogUtil.LogInfo($"Store: {name} couldn't find {limit} website customers in a row. It finishes this trade, then reboots (the same as its Reboot button). Other Switches keep trading.", "WebTrade");
         _ = Task.Run(async () =>
         {
             try
@@ -628,6 +629,9 @@ public sealed class StoreBridge<T> where T : PKM, new()
             }
         });
     }
+
+    /// <summary>A trade bot delivered a website order: its Switch works, so its count of missed customers starts over.</summary>
+    private void Delivered(PokeRoutineExecutor<T> bot) => _reboots.Delivered(bot);
 
     /// <summary>The panel controls of the program's bot that is this trade bot, or null if it isn't in the bot list.</summary>
     private BotSourcePanel? PanelFor(PokeRoutineExecutor<T> bot)
@@ -802,9 +806,11 @@ public sealed class StoreBridge<T> where T : PKM, new()
                 BatchTrades = pokemon,
             };
         }
-        // A Switch that keeps missing real website customers gets rebooted (admin and test orders never count).
+        // A Switch that misses real website customers several times in a row gets rebooted (admin and test orders never
+        // count as misses). Any delivered order shows the Switch works and starts its count over.
         if (!order.Test)
             notifier.OnNoShow = NoShow;
+        notifier.OnDelivered = Delivered;
 
         var entry = new TradeEntry<T>(detail, userId, routine, name, uniqueTradeId);
 

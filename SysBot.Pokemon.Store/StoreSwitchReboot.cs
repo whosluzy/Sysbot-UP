@@ -43,10 +43,11 @@ public sealed record SwitchRebootTimings(TimeSpan Poll, TimeSpan IdleWait, TimeS
 }
 
 /// <summary>
-/// Reboots a Switch whose trade bot couldn't find several website customers in Link Trade. A Switch stuck in offline
-/// mode keeps "searching" and never meets anyone; a reboot (the same as its Reboot button) brings it back. Counted per
-/// Switch since its last automatic reboot. The bridge counts real website customers only (no Discord, admin or test
-/// orders), and only that one Switch reboots.
+/// Reboots a Switch whose trade bot couldn't find several website customers in a row in Link Trade. A Switch stuck in
+/// offline mode keeps "searching" and never meets anyone; a reboot (the same as its Reboot button) brings it back.
+/// Counted per Switch; a delivered website order starts its count over, so customers who now and then never come don't
+/// add up to a reboot. The bridge counts real website customers only (no Discord, admin or test orders), and only that
+/// one Switch reboots.
 /// </summary>
 public sealed class StoreSwitchReboot
 {
@@ -55,7 +56,7 @@ public sealed class StoreSwitchReboot
     private readonly object _sync = new();
 
     /// <summary>
-    /// Counts one website customer this Switch couldn't find and returns its count so far. <paramref name="rebootNow"/>
+    /// Counts one more website customer in a row this Switch couldn't find and returns its count so far. <paramref name="rebootNow"/>
     /// is true when the count reached <paramref name="limit"/>: the count starts over and the Switch counts as
     /// rebooting until <see cref="Done"/>. Nothing counts while it reboots, and a limit of 0 or less never reboots.
     /// </summary>
@@ -84,6 +85,13 @@ public sealed class StoreSwitchReboot
     {
         lock (_sync)
             _rebooting.Remove(bot);
+    }
+
+    /// <summary>The Switch delivered a website order, so it works: its count of missed customers starts over.</summary>
+    public void Delivered(object bot)
+    {
+        lock (_sync)
+            _misses.Remove(bot);
     }
 
     /// <summary>

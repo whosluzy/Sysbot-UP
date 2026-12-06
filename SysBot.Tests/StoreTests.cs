@@ -781,6 +781,25 @@ public class StoreSwitchRebootTests
         due.Should().BeFalse();
     }
 
+    [Fact]
+    public void ADeliveredOrderStartsTheCountOver()
+    {
+        // In a row, not in total: a Switch that delivers in between works and isn't rebooted for the odd no-show.
+        var r = new StoreSwitchReboot();
+        object a = new(), b = new();
+        for (var i = 1; i < 7; i++)
+            r.CountNoShow(a, 7, out _).Should().Be(i);
+        r.CountNoShow(b, 7, out _).Should().Be(1);
+        r.Delivered(a);
+        r.CountNoShow(a, 7, out var due).Should().Be(1);
+        due.Should().BeFalse();
+        r.CountNoShow(b, 7, out _).Should().Be(2); // another Switch keeps its own count
+        for (var i = 2; i < 7; i++)
+            r.CountNoShow(a, 7, out _).Should().Be(i);
+        r.CountNoShow(a, 7, out due).Should().Be(7);
+        due.Should().BeTrue();
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(-1)]
@@ -875,5 +894,27 @@ public class StoreSwitchRebootTests
         n.Abandon();
         n.TradeCanceled(null!, null!, PokeTradeResult.NoTrainerFound);
         noShows.Should().Be(0);
+    }
+
+    [Fact]
+    public void ADeliveryIsReportedEvenIfTheStoreTookTheOrderBack()
+    {
+        var delivered = new List<string>();
+        var n = new StoreTradeNotifier<PK9>((_, _) => { }, "o1", 1) { OnDelivered = _ => delivered.Add("o1") };
+        n.TradeFinished(null!, null!, new PK9());
+        var m = new StoreTradeNotifier<PK9>((_, _) => { }, "o2", 1) { OnDelivered = _ => delivered.Add("o2") };
+        m.Abandon();
+        m.TradeFinished(null!, null!, new PK9()); // traded all the same: the Switch works
+        delivered.Should().Equal("o1", "o2");
+    }
+
+    [Fact]
+    public void ANoShowIsNotADelivery()
+    {
+        var n = new StoreTradeNotifier<PK9>((_, _) => { }, "o1", 1);
+        var delivered = 0;
+        n.OnDelivered = _ => delivered++;
+        n.TradeCanceled(null!, null!, PokeTradeResult.NoTrainerFound);
+        delivered.Should().Be(0);
     }
 }
