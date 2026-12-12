@@ -79,6 +79,9 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
         return CleanExit(CancellationToken.None);
     }
 
+    // Set by RebootAndStop, which reopens the game right before it starts the main loop.
+    private bool GameJustReopened;
+
     public override async Task MainLoop(CancellationToken token)
     {
         try
@@ -92,6 +95,21 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
             DisplaySID = sav.DisplaySID;
             DisplayTID = sav.DisplayTID;
             RecentTrainerCache.SetRecentTrainer(sav);
+
+            // The game's online flag can keep saying "online" after a Wi-Fi drop, so on Start the bot can't tell whether
+            // the game is really online. A freshly opened game always starts offline, which makes the online check true
+            // again: the Poké Portal step then connects with X+L. RebootAndStop has just reopened the game, so skip it there.
+            if (GameJustReopened)
+            {
+                GameJustReopened = false;
+            }
+            else
+            {
+                Log("Reopening the game so it connects online fresh before trading.");
+                await CloseGame(Hub.Config, token).ConfigureAwait(false);
+                await StartGame(Hub.Config, token).ConfigureAwait(false);
+            }
+
             await InitializeSessionOffsets(token).ConfigureAwait(false);
             OnConnectionSuccess();
 
@@ -121,6 +139,7 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
         if (!t.IsCancellationRequested)
         {
             Log("Restarting the main loop.");
+            GameJustReopened = true;
             await MainLoop(t).ConfigureAwait(false);
         }
     }
