@@ -461,6 +461,7 @@ public class PokeTradeBotLGPE(PokeTradeHub<PB7> Hub, PokeBotState Config) : Poke
 
     private void UpdateCountsAndExport(PokeTradeDetail<PB7> poke, PB7 received, PB7 toSend)
     {
+        TradeSuccessSignal.Raise(this); // a trade really happened: this Switch works
         var counts = TradeSettings;
         if (poke.Type == PokeTradeType.Random)
             counts.CountStatsSettings.AddCompletedDistribution();

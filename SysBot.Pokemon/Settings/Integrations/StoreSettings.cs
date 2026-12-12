@@ -34,6 +34,6 @@ public sealed class StoreSettings
     [Category(Store), Description("If a trade bot starts a store order and then says nothing for this many minutes, the order is released so the customer can try again (minimum 5).")]
     public int HungTradeMinutes { get; set; } = 20;
 
-    [Category(Store), Description("Reboot a Switch (the same as its Reboot button: the game closes and reopens, then the bot trades again) once its trade bot couldn't find this many website customers in a row in Link Trade (a delivered order starts the count over). Only that Switch reboots, after its current trade. Discord, admin and test orders don't count. 0 = never.")]
-    public int RebootAfterNoShows { get; set; } = 7;
+    [Category(Store), Description("Reboot a Switch (the same as its Reboot button: the game closes and reopens, then the bot trades again) once its trade bot couldn't find the SAME website customer this many times in Link Trade within 12 hours, with no successful trade (Discord or website) on that Switch in between. Only that Switch reboots, after its current trade; the website sends that customer to another bot of the game when one is online. Discord, admin and test orders don't count. 0 = never.")]
+    public int RebootAfterSameCustomerMisses { get; set; } = 5;
 }

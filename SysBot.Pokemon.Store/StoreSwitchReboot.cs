@@ -43,39 +43,48 @@ public sealed record SwitchRebootTimings(TimeSpan Poll, TimeSpan IdleWait, TimeS
 }
 
 /// <summary>
-/// Reboots a Switch whose trade bot couldn't find several website customers in a row in Link Trade. A Switch stuck in
-/// offline mode keeps "searching" and never meets anyone; a reboot (the same as its Reboot button) brings it back.
-/// Counted per Switch; a delivered website order starts its count over, so customers who now and then never come don't
-/// add up to a reboot. The bridge counts real website customers only (no Discord, admin or test orders), and only that
-/// one Switch reboots.
+/// Reboots a Switch whose trade bot couldn't find the same website customer several times in Link Trade. A Switch stuck
+/// in offline mode keeps "searching" and never meets anyone; a reboot (the same as its Reboot button) brings it back.
+/// Counted per Switch and per customer, within <see cref="Window"/> (the website uses the same window to send that
+/// customer to another bot). Any successful trade on that Switch (Discord or website) clears all of its counts. Only
+/// real website customers' misses count (no Discord, admin or test orders), and only that one Switch reboots.
 /// </summary>
 public sealed class StoreSwitchReboot
 {
-    private readonly Dictionary<object, int> _misses = new(ReferenceEqualityComparer.Instance);
+    /// <summary>Misses older than this no longer count (the website's MISS_WINDOW_HOURS).</summary>
+    public static readonly TimeSpan Window = TimeSpan.FromHours(12);
+
+    private readonly Dictionary<object, Dictionary<string, List<DateTime>>> _misses = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<object> _rebooting = new(ReferenceEqualityComparer.Instance);
     private readonly object _sync = new();
 
     /// <summary>
-    /// Counts one more website customer in a row this Switch couldn't find and returns its count so far. <paramref name="rebootNow"/>
-    /// is true when the count reached <paramref name="limit"/>: the count starts over and the Switch counts as
-    /// rebooting until <see cref="Done"/>. Nothing counts while it reboots, and a limit of 0 or less never reboots.
+    /// Counts one more time this Switch couldn't find this customer and returns that customer's count on this Switch.
+    /// <paramref name="rebootNow"/> is true when the count reached <paramref name="limit"/>: the Switch's counts start
+    /// over (the game is fresh after the reboot) and it counts as rebooting until <see cref="Done"/>. Nothing counts
+    /// while it reboots, and a limit of 0 or less never reboots.
     /// </summary>
-    public int CountNoShow(object bot, int limit, out bool rebootNow)
+    public int CountNoShow(object bot, string customer, int limit, out bool rebootNow, DateTime? now = null)
     {
+        var at = now ?? DateTime.UtcNow;
         lock (_sync)
         {
             rebootNow = false;
             if (_rebooting.Contains(bot))
                 return 0;
-            var count = (_misses.TryGetValue(bot, out var n) ? n : 0) + 1;
+            if (!_misses.TryGetValue(bot, out var byCustomer))
+                _misses[bot] = byCustomer = new Dictionary<string, List<DateTime>>(StringComparer.Ordinal);
+            if (!byCustomer.TryGetValue(customer, out var times))
+                byCustomer[customer] = times = [];
+            times.RemoveAll(t => at - t >= Window);
+            times.Add(at);
+            var count = times.Count;
             if (limit > 0 && count >= limit)
             {
-                _misses[bot] = 0;
+                _misses.Remove(bot);
                 _rebooting.Add(bot);
                 rebootNow = true;
-                return count;
             }
-            _misses[bot] = count;
             return count;
         }
     }
@@ -87,8 +96,11 @@ public sealed class StoreSwitchReboot
             _rebooting.Remove(bot);
     }
 
-    /// <summary>The Switch delivered a website order, so it works: its count of missed customers starts over.</summary>
-    public void Delivered(object bot)
+    /// <summary>
+    /// The Switch made a successful trade (any customer, Discord or website), so it works: every count on it starts
+    /// over. It only reboots after missing the same customer the limit times with no successful trade in between.
+    /// </summary>
+    public void Traded(object bot)
     {
         lock (_sync)
             _misses.Remove(bot);

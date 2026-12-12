@@ -45,4 +45,14 @@ public enum PokeTradeResult
 public static class PokeTradeResultExtensions
 {
     public static bool ShouldAttemptRetry(this PokeTradeResult t) => t >= PokeTradeResult.RoutineCancel;
+
+    /// <summary>
+    /// The bot itself went wrong in this trade (not the trainer): an internal error or a "Recover..." failure. The game
+    /// is restarted before the next trade so a stuck screen or a broken connection doesn't ruin the trades after it.
+    /// Not for RoutineCancel (the owner stopped the bot) or ExceptionConnection (the Switch connection is gone; the
+    /// program's own reconnect handles that).
+    /// </summary>
+    public static bool ShouldRestartGame(this PokeTradeResult t) => t is PokeTradeResult.ExceptionInternal
+        or PokeTradeResult.RecoverStart or PokeTradeResult.RecoverPostLinkCode or PokeTradeResult.RecoverOpenBox
+        or PokeTradeResult.RecoverReturnOverworld or PokeTradeResult.RecoverEnterUnionRoom;
 }

@@ -747,22 +747,36 @@ public class StoreSwitchRebootTests
     }
 
     [Fact]
-    public void SevenByDefault() => new StoreSettings().RebootAfterNoShows.Should().Be(7);
+    public void FiveByDefault() => new StoreSettings().RebootAfterSameCustomerMisses.Should().Be(5);
 
     [Fact]
-    public void EachSwitchCountsOnItsOwnAndRebootsAtTheLimit()
+    public void SameCustomerOnOneSwitchRebootsAtTheLimit()
     {
         var r = new StoreSwitchReboot();
         object a = new(), b = new();
-        for (var i = 1; i < 7; i++)
+        for (var i = 1; i < 5; i++)
         {
-            r.CountNoShow(a, 7, out var due).Should().Be(i);
+            r.CountNoShow(a, "ash", 5, out var due).Should().Be(i);
             due.Should().BeFalse();
         }
-        r.CountNoShow(b, 7, out var bDue).Should().Be(1); // another Switch keeps its own count
+        r.CountNoShow(b, "ash", 5, out var bDue).Should().Be(1); // another Switch keeps its own count
         bDue.Should().BeFalse();
-        r.CountNoShow(a, 7, out var aDue).Should().Be(7);
+        r.CountNoShow(a, "misty", 5, out var otherDue).Should().Be(1); // another customer has their own count
+        otherDue.Should().BeFalse();
+        r.CountNoShow(a, "ash", 5, out var aDue).Should().Be(5);
         aDue.Should().BeTrue();
+    }
+
+    [Fact]
+    public void DifferentCustomersNeverAddUp()
+    {
+        var r = new StoreSwitchReboot();
+        object a = new();
+        for (var i = 0; i < 20; i++)
+        {
+            r.CountNoShow(a, $"customer{i}", 5, out var due).Should().Be(1);
+            due.Should().BeFalse();
+        }
     }
 
     [Fact]
@@ -770,34 +784,44 @@ public class StoreSwitchRebootTests
     {
         var r = new StoreSwitchReboot();
         object a = new();
-        for (var i = 0; i < 6; i++)
-            r.CountNoShow(a, 7, out _);
-        r.CountNoShow(a, 7, out var due).Should().Be(7);
+        for (var i = 0; i < 4; i++)
+            r.CountNoShow(a, "ash", 5, out _);
+        r.CountNoShow(a, "ash", 5, out var due).Should().Be(5);
         due.Should().BeTrue();
-        r.CountNoShow(a, 7, out due).Should().Be(0); // rebooting: a second reboot never starts
+        r.CountNoShow(a, "ash", 5, out due).Should().Be(0); // rebooting: a second reboot never starts
         due.Should().BeFalse();
         r.Done(a);
-        r.CountNoShow(a, 7, out due).Should().Be(1);
+        r.CountNoShow(a, "ash", 5, out due).Should().Be(1);
         due.Should().BeFalse();
     }
 
     [Fact]
-    public void ADeliveredOrderStartsTheCountOver()
+    public void AnySuccessfulTradeStartsTheSwitchsCountsOver()
     {
-        // In a row, not in total: a Switch that delivers in between works and isn't rebooted for the odd no-show.
+        // Owner: it only reboots after 5 misses of the same customer with no successful trade in between.
         var r = new StoreSwitchReboot();
         object a = new(), b = new();
-        for (var i = 1; i < 7; i++)
-            r.CountNoShow(a, 7, out _).Should().Be(i);
-        r.CountNoShow(b, 7, out _).Should().Be(1);
-        r.Delivered(a);
-        r.CountNoShow(a, 7, out var due).Should().Be(1);
+        for (var i = 1; i < 5; i++)
+            r.CountNoShow(a, "ash", 5, out _).Should().Be(i);
+        r.CountNoShow(a, "misty", 5, out _).Should().Be(1);
+        r.CountNoShow(b, "ash", 5, out _).Should().Be(1);
+        r.Traded(a); // e.g. a Discord trade on that Switch
+        r.CountNoShow(a, "ash", 5, out var due).Should().Be(1);
         due.Should().BeFalse();
-        r.CountNoShow(b, 7, out _).Should().Be(2); // another Switch keeps its own count
-        for (var i = 2; i < 7; i++)
-            r.CountNoShow(a, 7, out _).Should().Be(i);
-        r.CountNoShow(a, 7, out due).Should().Be(7);
-        due.Should().BeTrue();
+        r.CountNoShow(a, "misty", 5, out _).Should().Be(1);
+        r.CountNoShow(b, "ash", 5, out _).Should().Be(2); // another Switch keeps its own count
+    }
+
+    [Fact]
+    public void MissesOlderThan12HoursDontCount()
+    {
+        var r = new StoreSwitchReboot();
+        object a = new();
+        var start = new DateTime(2026, 12, 11, 0, 0, 0, DateTimeKind.Utc);
+        for (var i = 0; i < 4; i++)
+            r.CountNoShow(a, "ash", 5, out _, start.AddMinutes(i));
+        r.CountNoShow(a, "ash", 5, out var due, start.AddHours(13)).Should().Be(1);
+        due.Should().BeFalse();
     }
 
     [Theory]
@@ -809,7 +833,7 @@ public class StoreSwitchRebootTests
         object a = new();
         for (var i = 0; i < 50; i++)
         {
-            r.CountNoShow(a, limit, out var due);
+            r.CountNoShow(a, "ash", limit, out var due);
             due.Should().BeFalse();
         }
     }

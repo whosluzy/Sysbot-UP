@@ -1356,9 +1356,13 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
         return PokeTradeResult.Success;
     }
 
+    // True once the game was restarted during the current trade, so an error after it doesn't restart it again.
+    private bool GameRestartedThisTrade;
+
     private async Task PerformTrade(SAV9SV sav, PokeTradeDetail<PK9> detail, PokeRoutineType type, uint priority, CancellationToken token)
     {
         PokeTradeResult result;
+        GameRestartedThisTrade = false;
         try
         {
             // All trades go through PerformLinkCodeTrade which will handle both regular and batch trades
@@ -1391,6 +1395,18 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
             else
                 HandleAbortedTrade(detail, type, priority, result);
         }
+
+        // The bot itself went wrong (not the trainer), e.g. RecoverStart or ExceptionInternal: restart the game before
+        // the next trade, unless this trade already restarted it.
+        if (result.ShouldRestartGame() && !GameRestartedThisTrade && !token.IsCancellationRequested)
+            await RestartGameAfterError(result, token).ConfigureAwait(false);
+    }
+
+    private async Task RestartGameAfterError(PokeTradeResult result, CancellationToken token)
+    {
+        Log($"The trade ended with {result}. Restarting the game before the next trade.");
+        await RestartGameSV(token).ConfigureAwait(false);
+        StartFromOverworld = true;
     }
 
     private async Task<PokeTradeResult> PerformLinkCodeTrade(SAV9SV sav, PokeTradeDetail<PK9> poke, CancellationToken token)
@@ -1900,6 +1916,7 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
 
     private async Task RestartGameSV(CancellationToken token)
     {
+        GameRestartedThisTrade = true;
         await ReOpenGame(Hub.Config, token).ConfigureAwait(false);
         await InitializeSessionOffsets(token).ConfigureAwait(false);
     }
@@ -1970,6 +1987,7 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
 
     private void UpdateCountsAndExport(PokeTradeDetail<PK9> poke, PK9 received, PK9 toSend)
     {
+        TradeSuccessSignal.Raise(this); // a trade really happened: this Switch works
         var counts = TradeSettings;
         if (poke.Type == PokeTradeType.Random)
             counts.CountStatsSettings.AddCompletedDistribution();
