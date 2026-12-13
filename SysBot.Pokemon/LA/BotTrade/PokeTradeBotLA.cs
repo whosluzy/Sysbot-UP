@@ -222,13 +222,9 @@ public class PokeTradeBotLA(PokeTradeHub<PA8> Hub, PokeBotState Config) : PokeRo
         return (null, PokeTradePriorities.TierFree);
     }
 
-    // True once the game was restarted during the current trade, so an error after it doesn't restart it again.
-    private bool GameRestartedThisTrade;
-
     private async Task PerformTrade(SAV8LA sav, PokeTradeDetail<PA8> detail, PokeRoutineType type, uint priority, CancellationToken token)
     {
         PokeTradeResult result;
-        GameRestartedThisTrade = false;
         try
         {
             if (detail.Type == PokeTradeType.Batch)
@@ -263,17 +259,6 @@ public class PokeTradeBotLA(PokeTradeHub<PA8> Hub, PokeBotState Config) : PokeRo
             else
                 HandleAbortedTrade(detail, type, priority, result);
         }
-
-        // The bot itself went wrong (not the trainer), e.g. RecoverStart or ExceptionInternal: restart the game before
-        // the next trade, unless this trade already restarted it.
-        if (result.ShouldRestartGame() && !GameRestartedThisTrade && !token.IsCancellationRequested)
-            await RestartGameAfterError(result, token).ConfigureAwait(false);
-    }
-
-    private async Task RestartGameAfterError(PokeTradeResult result, CancellationToken token)
-    {
-        Log($"The trade ended with {result}. Restarting the game before the next trade.");
-        await RestartGameLA(token).ConfigureAwait(false);
     }
 
     private async Task HandleAbortedBatchTrade(PokeTradeDetail<PA8> detail, PokeRoutineType type, uint priority, PokeTradeResult result, CancellationToken token)
@@ -1049,7 +1034,6 @@ public class PokeTradeBotLA(PokeTradeHub<PA8> Hub, PokeBotState Config) : PokeRo
 
     private async Task RestartGameLA(CancellationToken token)
     {
-        GameRestartedThisTrade = true;
         await ReOpenGame(Hub.Config, token).ConfigureAwait(false);
         await InitializeSessionOffsets(token).ConfigureAwait(false);
     }

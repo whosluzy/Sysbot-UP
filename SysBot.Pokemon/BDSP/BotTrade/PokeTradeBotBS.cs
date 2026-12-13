@@ -1153,13 +1153,9 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
         return PokeTradeResult.Success;
     }
 
-    // True once the game was restarted during the current trade, so an error after it doesn't restart it again.
-    private bool GameRestartedThisTrade;
-
     private async Task PerformTrade(SAV8BS sav, PokeTradeDetail<PB8> detail, PokeRoutineType type, uint priority, CancellationToken token)
     {
         PokeTradeResult result;
-        GameRestartedThisTrade = false;
         try
         {
             detail.IsProcessing = true;
@@ -1201,17 +1197,6 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
             // Ensure processing flag is reset
             detail.IsProcessing = false;
         }
-
-        // The bot itself went wrong (not the trainer), e.g. RecoverStart or ExceptionInternal: restart the game before
-        // the next trade, unless this trade already restarted it.
-        if (result.ShouldRestartGame() && !GameRestartedThisTrade && !token.IsCancellationRequested)
-            await RestartGameAfterError(result, token).ConfigureAwait(false);
-    }
-
-    private async Task RestartGameAfterError(PokeTradeResult result, CancellationToken token)
-    {
-        Log($"The trade ended with {result}. Restarting the game before the next trade.");
-        await RestartGameBDSP(token).ConfigureAwait(false);
     }
 
     private async Task<PokeTradeResult> PerformBatchTrade(SAV8BS sav, PokeTradeDetail<PB8> poke, CancellationToken token)
@@ -1705,7 +1690,6 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
 
     private async Task RestartGameBDSP(CancellationToken token)
     {
-        GameRestartedThisTrade = true;
         await ReOpenGame(Hub.Config, token).ConfigureAwait(false);
         await InitializeSessionOffsets(token).ConfigureAwait(false);
     }

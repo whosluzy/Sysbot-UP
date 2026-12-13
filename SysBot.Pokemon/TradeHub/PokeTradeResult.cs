@@ -51,6 +51,7 @@ public static class PokeTradeResultExtensions
     /// is restarted before the next trade so a stuck screen or a broken connection doesn't ruin the trades after it.
     /// Not for RoutineCancel (the owner stopped the bot) or ExceptionConnection (the Switch connection is gone; the
     /// program's own reconnect handles that).
+    /// Only the Scarlet &amp; Violet trade bot uses this; the other games don't restart after these results.
     /// </summary>
     public static bool ShouldRestartGame(this PokeTradeResult t) => t is PokeTradeResult.ExceptionInternal
         or PokeTradeResult.RecoverStart or PokeTradeResult.RecoverPostLinkCode or PokeTradeResult.RecoverOpenBox

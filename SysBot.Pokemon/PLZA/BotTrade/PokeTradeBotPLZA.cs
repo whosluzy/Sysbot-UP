@@ -1105,13 +1105,9 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
 
     #region Core Trade Logic
 
-    // True once the game was restarted during the current trade, so an error after it doesn't restart it again.
-    private bool GameRestartedThisTrade;
-
     private async Task PerformTrade(SAV9ZA sav, PokeTradeDetail<PA9> detail, PokeRoutineType type, uint priority, CancellationToken token)
     {
         PokeTradeResult result;
-        GameRestartedThisTrade = false;
         try
         {
             // All trades go through PerformLinkCodeTrade which will handle both regular and batch trades
@@ -1144,18 +1140,6 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
             else
                 HandleAbortedTrade(detail, type, priority, result);
         }
-
-        // The bot itself went wrong (not the trainer), e.g. RecoverStart or ExceptionInternal: restart the game before
-        // the next trade, unless this trade already restarted it.
-        if (result.ShouldRestartGame() && !GameRestartedThisTrade && !token.IsCancellationRequested)
-            await RestartGameAfterError(result, token).ConfigureAwait(false);
-    }
-
-    private async Task RestartGameAfterError(PokeTradeResult result, CancellationToken token)
-    {
-        Log($"The trade ended with {result}. Restarting the game before the next trade.");
-        await RestartGamePLZA(token).ConfigureAwait(false);
-        StartFromOverworld = true;
     }
 
     private async Task<PokeTradeResult> PerformLinkCodeTrade(SAV9ZA sav, PokeTradeDetail<PA9> poke, CancellationToken token)
@@ -1638,7 +1622,6 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
 
     private async Task RestartGamePLZA(CancellationToken token)
     {
-        GameRestartedThisTrade = true;
         await ReOpenGame(Hub.Config, token).ConfigureAwait(false);
         _cachedBoxOffset = null; // Invalidate box offset cache after restart
 
