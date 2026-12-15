@@ -1,6 +1,7 @@
 using PKHeX.Core;
 using System;
 using System.Linq;
+using SysBot.Pokemon.Helpers;
 
 namespace SysBot.Pokemon.Store;
 
@@ -36,7 +37,12 @@ public static class StorePokemonBuilder<T> where T : PKM, new()
         // Multi-line sets are parsed the same way the Discord front-end does.
         // (ShowdownUtil.ConvertToShowdown is for single-line Twitch input and drops Shiny/Nature from multi-line text.)
         var text = setText.Replace("\r\n", "\n").Trim();
-        // "HOME: Yes": send the bundled HOME-ready file (Legendaries/Mythicals), never a generated one.
+        // "HOME: <file name>": the customer picked one of our HOME-ready files. It's sent exactly like a file attached to
+        // .trade: no Showdown set is read or generated.
+        var homeFile = HomeFileName(text);
+        if (homeFile != null)
+            return SendFile(StoreHomeFiles.Get<T>(homeFile), out error);
+        // "HOME: Yes" (older orders): send the bundled HOME-ready file (Legendaries/Mythicals), never a generated one.
         var home = WantsHome(text);
         if (home)
             text = string.Join('\n', text.Split('\n').Where(l => !l.Trim().StartsWith("HOME:", StringComparison.OrdinalIgnoreCase)));
@@ -182,6 +188,61 @@ public static class StorePokemonBuilder<T> where T : PKM, new()
             return null;
         }
         if (!new LegalityAnalysis(pk).Valid)
+        {
+            error = "HOME-ready file is not legal";
+            return null;
+        }
+        return pk;
+    }
+
+    /// <summary>The file named by a "HOME: <file name>" line (anything but "Yes"), else null.</summary>
+    private static string? HomeFileName(string text)
+    {
+        foreach (var raw in text.Split('\n'))
+        {
+            var line = raw.Trim();
+            if (!line.StartsWith("HOME:", StringComparison.OrdinalIgnoreCase))
+                continue;
+            var name = line["HOME:".Length..].Trim();
+            if (name.EndsWith(".pk9", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".pk8", StringComparison.OrdinalIgnoreCase))
+                return name;
+        }
+        return null;
+    }
+
+    /// <summary>The checks .trade runs on an attached file (Discord Helpers.AddTradeToQueueAsync): blocked from trading,
+    /// blocked held item, and legal (a nickname-only problem is fixed by clearing the nickname). Nothing else is changed.</summary>
+    private static T? SendFile(T? pk, out string error)
+    {
+        error = string.Empty;
+        if (pk == null)
+        {
+            error = "no such HOME-ready file";
+            return null;
+        }
+        if (!pk.CanBeTraded())
+        {
+            error = "blocked from trading";
+            return null;
+        }
+        if (TradeExtensions<T>.IsItemBlocked(pk))
+        {
+            error = "held item can't be traded";
+            return null;
+        }
+        var la = new LegalityAnalysis(pk);
+        if (!la.Valid && la.Results.Any(r => r.Identifier is CheckIdentifier.Nickname))
+        {
+            var clone = (T)pk.Clone();
+            _ = clone.ClearNickname();
+            var laNick = new LegalityAnalysis(clone);
+            if (laNick.Valid)
+            {
+                pk = clone;
+                la = laNick;
+            }
+        }
+        if (!la.Valid)
         {
             error = "HOME-ready file is not legal";
             return null;
