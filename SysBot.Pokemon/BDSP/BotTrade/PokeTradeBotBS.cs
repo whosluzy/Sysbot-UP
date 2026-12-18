@@ -111,8 +111,11 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
             var sav = await IdentifyTrainer(token).ConfigureAwait(false);
             RecentTrainerCache.SetRecentTrainer(sav);
 
-            await RestartGameIfCantLeaveUnionRoom(token).ConfigureAwait(false);
+            // Find the Union Room flags before checking them: checked first, the check read memory address 0, which
+            // some Switches never answer, so the bot hung after "identified" and never traded (Dec 18 2026).
+            // A game restart here caches the offsets again (RestartGameBDSP).
             await InitializeSessionOffsets(token).ConfigureAwait(false);
+            await RestartGameIfCantLeaveUnionRoom(token).ConfigureAwait(false);
             OnConnectionSuccess();
             Log($"Starting main {nameof(PokeTradeBotBS)} loop.");
             await InnerLoop(sav, token).ConfigureAwait(false);
