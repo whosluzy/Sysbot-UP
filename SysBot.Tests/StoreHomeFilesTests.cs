@@ -79,9 +79,33 @@ public class StoreHomeFilesTests(ITestOutputHelper output)
         Assert.NotNull(StorePokemonBuilder<PK8>.Build("Eternatus\nHOME: Yes", out error));
 
         // No file = refused, never generated instead.
-        Assert.Null(StorePokemonBuilder<PK9>.Build("Arceus\nHOME: Yes", out error));
+        Assert.Null(StorePokemonBuilder<PK9>.Build("Cosmoem\nHOME: Yes", out error));
         Assert.Contains("no HOME-ready file", error);
         // A normal set is still generated as before.
         Assert.NotNull(StorePokemonBuilder<PK9>.Build("Garchomp\nLevel: 100", out error));
+    }
+
+    [Fact]
+    public void Original_pk8_goes_to_Scarlet_Violet_like_a_trade_attachment()
+    {
+        // The owner's shiny Regieleki, an original Sword .pk8: the file stays as it is; Scarlet/Violet gets it the way
+        // .trade sends an attached .pk8, same Pokémon, same HOME tracker.
+        const string name = "0894-0-s-11CEA64A.pk8";
+        var file = StoreHomeFiles.Files.Single(f => f.Name == name).Pk;
+        Assert.IsType<PK8>(file);
+        var pk = StorePokemonBuilder<PK9>.Build($"HOME: {name}", out var error);
+        Assert.True(pk != null, error);
+        Assert.True(pk!.IsShiny);
+        Assert.Equal(file.EncryptionConstant, pk.EncryptionConstant);
+        Assert.Equal(file.PID, pk.PID);
+        Assert.Equal(((IHomeTrack)file).Tracker, ((IHomeTrack)pk).Tracker);
+        Assert.NotEqual(0ul, ((IHomeTrack)pk).Tracker);
+        Assert.True(new LegalityAnalysis(pk).Valid);
+        // The bundled file itself is untouched.
+        Assert.Equal(file.Data.ToArray(), StoreHomeFiles.Get<PK8>(name)!.Data.ToArray());
+
+        // Never the other way: a .pk9 is not sent to Sword/Shield.
+        var pk9 = StoreHomeFiles.Files.First(f => f.Pk is PK9).Name;
+        Assert.Null(StoreHomeFiles.Get<PK8>(pk9));
     }
 }

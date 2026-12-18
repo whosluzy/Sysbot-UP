@@ -14,6 +14,7 @@ namespace SysBot.Pokemon.Store;
 /// Only the website store uses them; Discord trades never do. An order names the exact file ("HOME: <file name>", the
 /// customer picks one when a Pokémon has several, e.g. different events) and the bot sends it the way it sends a file
 /// attached to .trade. Older orders say "HOME: Yes" and get the first file for that species, form and shininess.
+/// Every file is an original, byte for byte as the owner or the collection had it: files are never converted or edited.
 /// </summary>
 public static class StoreHomeFiles
 {
@@ -47,13 +48,19 @@ public static class StoreHomeFiles
     }
 
     /// <summary>A copy of the HOME-ready file with this name (e.g. "0151-0-s-A3F0ED8E.pk9"), or null if there isn't one
-    /// for this game.</summary>
+    /// for this game. A Scarlet/Violet order can name an original Sword/Shield .pk8: it is sent the way .trade sends an
+    /// attached .pk8 (Helpers.GetRequest: EntityConverter.ConvertToType in memory, at send time). The bundled file is
+    /// never changed. Only .pk8 to Scarlet/Violet, never .pk9 to Sword/Shield.</summary>
     public static T? Get<T>(string name) where T : PKM
     {
         foreach (var (file, pk) in Files)
         {
-            if (pk is T t && string.Equals(file, name, StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(file, name, StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (pk is T t)
                 return (T)t.Clone();
+            if (pk is PK8 && typeof(T) == typeof(PK9))
+                return EntityConverter.ConvertToType(pk.Clone(), typeof(T), out _) as T;
         }
         return null;
     }
