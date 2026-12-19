@@ -565,8 +565,13 @@ namespace SysBot.Pokemon.WinForms
                 LogUtil.LogInfo("Restarting all the consoles...", "Form"); // Log the restart bots action
                 RunningEnvironment.InitializeStart();                      // Start up the bot runner again
                 SendAll(WebApi.BotControlCommand.RebootAndStop);                  // Send the RebootAndStop command to all bots
-                await Task.Delay(5_000).ConfigureAwait(false);             // Add a 5 second delay before restarting the bots
-                SendAll(WebApi.BotControlCommand.Start);                          // Start the bot after the delay
+                // Dec 19 2026: a fixed 5 s wait started the bots while the games were still rebooting (both then used the
+                // same connection and crashed) or before the reboot stop (the Start was ignored). Wait for every reboot to
+                // finish (at most 10 minutes); a reboot that failed is restarted by the recovery service.
+                await Task.Delay(1_000).ConfigureAwait(false);
+                for (int waited = 0; waited < 600 && RunningEnvironment.Bots.Any(b => b.IsRebooting); waited++)
+                    await Task.Delay(1_000).ConfigureAwait(false);
+                SendAll(WebApi.BotControlCommand.Start);                          // Start the bots once the games are back
                 _logsForm.LogsBox.Select();                                // Select the logs box in the LogsForm to write to
 
                 if (Bots.Count == 0)

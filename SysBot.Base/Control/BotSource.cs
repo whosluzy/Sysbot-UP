@@ -15,7 +15,14 @@ public class BotSource<T>(RoutineExecutor<T> Bot) : IDisposable
 
     public bool IsPaused { get; private set; }
 
-    public bool IsRunning { get; private set; }
+    private volatile bool _isRunning;
+    private volatile bool _isRebooting;
+
+    /// <summary>Running a routine, or rebooting the game (a reboot counts as running so a Start can't overlap it).</summary>
+    public bool IsRunning { get => _isRunning || _isRebooting; private set => _isRunning = value; }
+
+    /// <summary>A Reboot + Stop is still in progress.</summary>
+    public bool IsRebooting => _isRebooting;
 
     public bool IsStopping { get; private set; }
 
@@ -40,15 +47,45 @@ public class BotSource<T>(RoutineExecutor<T> Bot) : IDisposable
             .ContinueWith(_ => IsPaused = false, TaskContinuationOptions.OnlyOnFaulted);
     }
 
+    // Dec 19 2026: the old version set IsRunning = true right away, but the Stop it had just started set it back to false a
+    // moment later while the reboot was still going. "Restart all consoles" then sent Start 5 s later, which ran the bot on
+    // the same connection as the reboot ("Already connected prior, skipping initial connection") and both crashed; when
+    // the Stop finished later instead, that Start was ignored and the bot stayed stopped. Now the reboot waits for the
+    // stop to finish and counts as running until it is done.
     public void RebootAndStop()
     {
+        if (_isRebooting)
+            return;
+
         Stop();
 
-        Task.Run(() => Bot.RebootAndStopAsync(Source.Token)
-            .ContinueWith(ReportFailure, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously)
-            .ContinueWith(_ => IsRunning = false));
+        // A reboot that fails (console unreachable) is a crash the recovery service restarts; one that finishes stays stopped.
+        StopRequested = false;
+        LastRunFaulted = false;
+        HasStarted = true;
+        _isRebooting = true;
 
-        IsRunning = true;
+        Task.Run(async () =>
+        {
+            try
+            {
+                while (IsStopping)
+                    await Task.Delay(100).ConfigureAwait(false);
+                await Bot.RebootAndStopAsync(Source.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Stopped by the owner during the reboot.
+            }
+            catch (Exception ex)
+            {
+                ReportFailure(Task.FromException(ex));
+            }
+            finally
+            {
+                _isRebooting = false;
+            }
+        });
     }
 
     public void Restart()

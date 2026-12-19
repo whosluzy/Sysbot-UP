@@ -29,10 +29,13 @@ public sealed class SwitchSocketAsync : SwitchSocket, ISwitchConnectionAsync
 
     public override void Connect()
     {
+        // Dec 19 2026: this used to skip connecting when the socket still said "connected". After a Wi-Fi drop a dead socket
+        // keeps saying that, so a Start or a reboot reused it and crashed at once ("An established connection was aborted").
+        // Always open a fresh connection instead.
         if (Connected)
         {
-            Log("Already connected prior, skipping initial connection.");
-            return;
+            Log("Replacing the previous connection with a fresh one.");
+            DropConnection();
         }
 
         Log("Connecting to device...");

@@ -20,11 +20,18 @@ public class RecoveryTests
     {
         public volatile bool RanMainLoop;
         public volatile bool SawGameRestartFlag;
+        public volatile int MainLoops;
+        public volatile int Reboots;
+        public int RebootSeconds = 3;
 
         public override string GetSummary() => "fake";
         public override Task HardStop() => Task.CompletedTask;
         public override Task InitialStartup(CancellationToken token) => Task.CompletedTask;
-        public override Task RebootAndStop(CancellationToken token) => Task.CompletedTask;
+        public override async Task RebootAndStop(CancellationToken token)
+        {
+            Reboots++;
+            await Task.Delay(TimeSpan.FromSeconds(RebootSeconds), token).ConfigureAwait(false);
+        }
         public override Task SetController(ControllerType Controller, CancellationToken token) => Task.CompletedTask;
         public override void SoftStop() { }
 
@@ -33,6 +40,7 @@ public class RecoveryTests
             SawGameRestartFlag = RestartGameOnStart;
             RestartGameOnStart = false;
             RanMainLoop = true;
+            MainLoops++;
             await Task.Delay(Timeout.Infinite, token).ConfigureAwait(false);
         }
     }
@@ -98,6 +106,94 @@ public class RecoveryTests
             (await WaitFor(() => bot.RanMainLoop, 40)).Should().BeTrue();
             bot.SawGameRestartFlag.Should().BeTrue("a recovered bot reopens the game before trading");
             source.IsRunning.Should().BeTrue();
+        }
+        finally
+        {
+            runner.StopAll();
+            listener.Stop();
+        }
+    }
+
+    [Fact]
+    public async Task ARebootCountsAsRunningSoAStartCannotOverlapIt()
+    {
+        var port = FreePort();
+        var (runner, bot) = MakeBot(port);
+        var listener = new TcpListener(IPAddress.Loopback, port);
+        listener.Start();
+        var source = runner.Bots[0];
+        try
+        {
+            source.RebootAndStop();
+            await Task.Delay(1_500);
+            source.IsRunning.Should().BeTrue("the game is still rebooting");
+            source.IsRebooting.Should().BeTrue();
+
+            source.Start(); // what "Restart all consoles" did 5 s after the reboot
+            await Task.Delay(500);
+            bot.MainLoops.Should().Be(0, "a Start during the reboot must not run the bot on the same connection");
+
+            (await WaitFor(() => !source.IsRebooting, 15)).Should().BeTrue();
+            bot.Reboots.Should().Be(1);
+            source.LastRunFaulted.Should().BeFalse();
+
+            source.Start(); // after the reboot it starts normally
+            (await WaitFor(() => bot.MainLoops == 1, 15)).Should().BeTrue();
+        }
+        finally
+        {
+            runner.StopAll();
+            listener.Stop();
+        }
+    }
+
+    [Fact]
+    public async Task AFailedRebootIsRecoveredOnceTheConsoleIsBack()
+    {
+        var port = FreePort();
+        var (runner, bot) = MakeBot(port);
+        using var service = new BotRecoveryService<PokeBotState>(runner, Config());
+        var source = runner.Bots[0];
+
+        source.RebootAndStop(); // console unreachable: the reboot can't connect
+        (await WaitFor(() => source.LastRunFaulted && !source.IsRunning, 15)).Should().BeTrue();
+
+        var listener = new TcpListener(IPAddress.Loopback, port);
+        listener.Start();
+        try
+        {
+            (await WaitFor(() => bot.RanMainLoop, 40)).Should().BeTrue();
+            bot.SawGameRestartFlag.Should().BeTrue();
+        }
+        finally
+        {
+            runner.StopAll();
+            listener.Stop();
+        }
+    }
+
+    [Fact]
+    public async Task EveryStartOpensAFreshConnection()
+    {
+        var port = FreePort();
+        var (runner, bot) = MakeBot(port);
+        var listener = new TcpListener(IPAddress.Loopback, port);
+        listener.Start();
+        var source = runner.Bots[0];
+        try
+        {
+            source.Start();
+            (await WaitFor(() => bot.MainLoops == 1, 15)).Should().BeTrue();
+            using var first = await listener.AcceptTcpClientAsync();
+
+            source.Stop(); // the socket stays open after a stop, like after a Wi-Fi drop
+            (await WaitFor(() => !source.IsRunning, 15)).Should().BeTrue();
+
+            source.Start();
+            (await WaitFor(() => bot.MainLoops == 2, 15)).Should().BeTrue();
+            var second = listener.AcceptTcpClientAsync();
+            (await Task.WhenAny(second, Task.Delay(5_000))).Should().Be(second, "the old code reused the old socket");
+            second.Result.Dispose();
         }
         finally
         {
