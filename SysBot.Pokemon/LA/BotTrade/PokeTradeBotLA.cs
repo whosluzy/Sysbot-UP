@@ -78,6 +78,13 @@ public class PokeTradeBotLA(PokeTradeHub<PA8> Hub, PokeBotState Config) : PokeRo
             var sav = await IdentifyTrainer(token).ConfigureAwait(false);
             RecentTrainerCache.SetRecentTrainer(sav);
             await InitializeSessionOffsets(token).ConfigureAwait(false);
+            // Dec 19 2026: back after a crash (Wi-Fi drop): reopen the game so it goes online fresh before trading.
+            if (RestartGameOnStart)
+            {
+                RestartGameOnStart = false;
+                Log("Reconnected after a crash: reopening the game so it goes online fresh.");
+                await RestartGameLA(token).ConfigureAwait(false);
+            }
             OnConnectionSuccess();
             Log($"Starting main {nameof(PokeTradeBotLA)} loop.");
             await InnerLoop(sav, token).ConfigureAwait(false);

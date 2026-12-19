@@ -99,6 +99,7 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
             // The game's online flag can keep saying "online" after a Wi-Fi drop, so on Start the bot can't tell whether
             // the game is really online. A freshly opened game always starts offline, which makes the online check true
             // again: the Poké Portal step then connects with X+L. RebootAndStop has just reopened the game, so skip it there.
+            RestartGameOnStart = false; // SV reopens the game on every start (below), crash or not
             if (GameJustReopened)
             {
                 GameJustReopened = false;

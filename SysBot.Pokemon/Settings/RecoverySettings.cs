@@ -45,5 +45,14 @@ public class RecoverySettings
     [Category(Recovery), Description("Minimum uptime in seconds before a bot is considered stable (resets recovery attempts).")]
     public int MinimumStableUptimeSeconds { get; set; } = 600; // 10 minutes
 
+    [Category(Recovery), Description("Keep trying to restart a crashed bot until the console answers again (Wi-Fi drops, router restarts), instead of giving up after the attempt and crash limits above.")]
+    public bool RetryUntilBack { get; set; } = true;
+
+    [Category(Recovery), Description("With Retry Until Back on: the longest wait in seconds between tries while the console can't be reached.")]
+    public int RetryUntilBackMaxDelaySeconds { get; set; } = 30;
+
+    [Category(Recovery), Description("When a crashed bot reconnects, close and reopen the game first so it goes online fresh before trading again.")]
+    public bool RestartGameAfterRecovery { get; set; } = true;
+
     public override string ToString() => "Bot Recovery Settings";
 }

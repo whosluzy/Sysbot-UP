@@ -119,11 +119,14 @@ public sealed class BotRecoveryService<T> : IDisposable where T : class, IConsol
             foreach (var bot in _runner.Bots)
             {
                 var botName = bot.Bot.Connection.Name;
-                if (!_recoveryStates.TryGetValue(botName, out var state))
-                    continue;
+                // Dec 19 2026: bots are added when the app loads, before this service exists, so none were registered and
+                // a crashed bot was never restarted. Every bot of the runner is watched now.
+                var state = _recoveryStates.GetOrAdd(botName, name => new BotRecoveryState { BotName = name, LastStartTime = DateTime.UtcNow });
 
-                // Check if bot has crashed or stopped
-                if (!bot.IsRunning && !bot.IsStopping && !state.IsRecovering)
+                // A crash is a run that ended with an error while nobody asked the bot to stop.
+                // RecoverIntentionalStops also restarts bots that ended without an error (still never one the owner stopped).
+                var crashed = bot.HasStarted && !bot.StopRequested && (bot.LastRunFaulted || _config.RecoverIntentionalStops);
+                if (crashed && !bot.IsRunning && !bot.IsStopping && !state.IsRecovering)
                 {
                     // Check if we should attempt recovery
                     if (ShouldAttemptRecovery(bot, state))
@@ -149,14 +152,9 @@ public sealed class BotRecoveryService<T> : IDisposable where T : class, IConsol
             _recoveryLock.Release();
         }
 
-        // Attempt recovery for crashed bots
-        foreach (var (bot, state) in botsToRecover)
-        {
-            if (cancellationToken.IsCancellationRequested)
-                break;
-                
-            await AttemptRecovery(bot, state, cancellationToken).ConfigureAwait(false);
-        }
+        // Recover crashed bots side by side: when the Wi-Fi drops every bot crashes at once, and one by one the last
+        // bot waited for all the others.
+        await Task.WhenAll(botsToRecover.Select(b => AttemptRecovery(b.bot, b.state, cancellationToken))).ConfigureAwait(false);
     }
 
     private bool ShouldAttemptRecovery(BotSource<T> bot, BotRecoveryState state)
@@ -169,16 +167,20 @@ public sealed class BotRecoveryService<T> : IDisposable where T : class, IConsol
             return false;
         }
 
+        // Clean up old crash history
+        state.RemoveOldCrashes(crash =>
+            (DateTime.UtcNow - crash).TotalMinutes > _config.CrashHistoryWindowMinutes);
+
+        // Retry Until Back: no attempt or crash limits, keep trying until the console answers again.
+        if (_config.RetryUntilBack)
+            return PastCooldown(state);
+
         // Check if we've exceeded max attempts
         if (state.ConsecutiveFailures >= _config.MaxRecoveryAttempts)
         {
             LogUtil.LogError($"Bot {botName} has exceeded maximum recovery attempts ({_config.MaxRecoveryAttempts})", "Recovery");
             return false;
         }
-
-        // Clean up old crash history
-        state.RemoveOldCrashes(crash => 
-            (DateTime.UtcNow - crash).TotalMinutes > _config.CrashHistoryWindowMinutes);
 
         // Check crash frequency
         if (state.CrashHistory.Count >= _config.MaxCrashesInWindow)
@@ -187,25 +189,25 @@ public sealed class BotRecoveryService<T> : IDisposable where T : class, IConsol
             return false;
         }
 
-        // Check cooldown period
-        if (state.LastRecoveryAttempt.HasValue)
-        {
-            var timeSinceLastAttempt = DateTime.UtcNow - state.LastRecoveryAttempt.Value;
-            var requiredDelay = CalculateBackoffDelay(state.ConsecutiveFailures);
-            
-            if (timeSinceLastAttempt.TotalSeconds < requiredDelay)
-            {
-                return false;
-            }
-        }
+        return PastCooldown(state);
+    }
 
-        return true;
+    private bool PastCooldown(BotRecoveryState state)
+    {
+        if (!state.LastRecoveryAttempt.HasValue)
+            return true;
+        var timeSinceLastAttempt = DateTime.UtcNow - state.LastRecoveryAttempt.Value;
+        return timeSinceLastAttempt.TotalSeconds >= CalculateBackoffDelay(state.ConsecutiveFailures);
     }
 
     private double CalculateBackoffDelay(int attemptNumber)
     {
-        var delay = _config.InitialRecoveryDelaySeconds * Math.Pow(_config.BackoffMultiplier, attemptNumber);
-        return Math.Min(delay, _config.MaxRecoveryDelaySeconds);
+        // The attempt number is capped so a long outage (hundreds of tries) never overflows the power.
+        var delay = _config.InitialRecoveryDelaySeconds * Math.Pow(_config.BackoffMultiplier, Math.Min(attemptNumber, 20));
+        var max = _config.RetryUntilBack
+            ? Math.Min(_config.MaxRecoveryDelaySeconds, Math.Max(5, _config.RetryUntilBackMaxDelaySeconds))
+            : _config.MaxRecoveryDelaySeconds;
+        return Math.Min(delay, max);
     }
 
     private async Task AttemptRecovery(BotSource<T> bot, BotRecoveryState state, CancellationToken cancellationToken)
@@ -215,19 +217,24 @@ public sealed class BotRecoveryService<T> : IDisposable where T : class, IConsol
         state.ConsecutiveFailures++;
         state.AddCrashTime(DateTime.UtcNow);
 
+        // With Retry Until Back a long outage means hundreds of tries: tell Discord once per outage, not on every try.
+        var firstTry = state.ConsecutiveFailures == 1;
         try
         {
-            // Notify about crash
-            BotCrashed?.Invoke(this, new BotCrashEventArgs 
-            { 
-                BotName = botName, 
-                CrashTime = DateTime.UtcNow,
-                AttemptNumber = state.ConsecutiveFailures 
-            });
+            if (firstTry || !_config.RetryUntilBack)
+            {
+                BotCrashed?.Invoke(this, new BotCrashEventArgs
+                {
+                    BotName = botName,
+                    CrashTime = DateTime.UtcNow,
+                    AttemptNumber = state.ConsecutiveFailures
+                });
+            }
 
-            LogUtil.LogInfo($"Attempting recovery for bot {botName} (attempt {state.ConsecutiveFailures}/{_config.MaxRecoveryAttempts})", "Recovery");
+            var limit = _config.RetryUntilBack ? "until it's back" : $"{_config.MaxRecoveryAttempts}";
+            LogUtil.LogInfo($"Attempting recovery for bot {botName} (attempt {state.ConsecutiveFailures}/{limit})", "Recovery");
 
-            if (_config.NotifyOnRecoveryAttempt)
+            if (_config.NotifyOnRecoveryAttempt && (firstTry || !_config.RetryUntilBack))
             {
                 RecoveryAttempted?.Invoke(this, new BotRecoveryEventArgs 
                 { 
@@ -241,11 +248,18 @@ public sealed class BotRecoveryService<T> : IDisposable where T : class, IConsol
             var delay = CalculateBackoffDelay(state.ConsecutiveFailures - 1);
             await Task.Delay(TimeSpan.FromSeconds(delay), cancellationToken).ConfigureAwait(false);
 
+            // The owner stopped (or started) the bot while we waited: leave it alone.
+            if (bot.StopRequested || bot.IsRunning || bot.IsStopping)
+                return;
+
             // Attempt to restart the bot
             await Task.Run(() =>
             {
                 try
                 {
+                    // Fresh socket (a socket the Wi-Fi drop killed can still say "connected"), and reopen the game once
+                    // the console answers so it goes online again.
+                    bot.Bot.PrepareForRecovery(_config.RestartGameAfterRecovery);
                     bot.Start();
                     state.LastStartTime = DateTime.UtcNow;
                     state.IsIntentionallyStopped = false;
@@ -279,7 +293,7 @@ public sealed class BotRecoveryService<T> : IDisposable where T : class, IConsol
         {
             LogUtil.LogError($"Recovery failed for bot {botName}: {ex.Message}", "Recovery");
             
-            if (state.ConsecutiveFailures >= _config.MaxRecoveryAttempts && _config.NotifyOnRecoveryFailure)
+            if (!_config.RetryUntilBack && state.ConsecutiveFailures >= _config.MaxRecoveryAttempts && _config.NotifyOnRecoveryFailure)
             {
                 RecoveryFailed?.Invoke(this, new BotRecoveryEventArgs 
                 { 
@@ -378,6 +392,9 @@ public class RecoveryConfiguration
     public int MinimumStableUptimeSeconds { get; set; } = 600;
     public bool NotifyOnRecoveryAttempt { get; set; } = true;
     public bool NotifyOnRecoveryFailure { get; set; } = true;
+    public bool RetryUntilBack { get; set; } = true;
+    public int RetryUntilBackMaxDelaySeconds { get; set; } = 30;
+    public bool RestartGameAfterRecovery { get; set; } = true;
 }
 
 /// <summary>

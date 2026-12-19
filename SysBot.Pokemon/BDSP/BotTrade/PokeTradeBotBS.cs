@@ -115,6 +115,13 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
             // some Switches never answer, so the bot hung after "identified" and never traded (Dec 18 2026).
             // A game restart here caches the offsets again (RestartGameBDSP).
             await InitializeSessionOffsets(token).ConfigureAwait(false);
+            // Dec 19 2026: back after a crash (Wi-Fi drop): reopen the game so it goes online fresh before trading.
+            if (RestartGameOnStart)
+            {
+                RestartGameOnStart = false;
+                Log("Reconnected after a crash: reopening the game so it goes online fresh.");
+                await RestartGameBDSP(token).ConfigureAwait(false);
+            }
             await RestartGameIfCantLeaveUnionRoom(token).ConfigureAwait(false);
             OnConnectionSuccess();
             Log($"Starting main {nameof(PokeTradeBotBS)} loop.");

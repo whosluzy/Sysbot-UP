@@ -130,6 +130,14 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
 
             StartFromOverworld = true;
 
+            // Dec 19 2026: back after a crash (Wi-Fi drop): reopen the game so it goes online fresh before trading.
+            if (RestartGameOnStart)
+            {
+                RestartGameOnStart = false;
+                Log("Reconnected after a crash: reopening the game so it goes online fresh.");
+                await RestartGamePLZA(token).ConfigureAwait(false);
+            }
+
             Log("Initializing bot...");
             if (!await CheckIfOnOverworld(token).ConfigureAwait(false))
             {

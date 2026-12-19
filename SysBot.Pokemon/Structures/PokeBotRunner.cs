@@ -130,7 +130,10 @@ public abstract class PokeBotRunner<T> : RecoverableBotRunner<PokeBotState>, IPo
             RecoverIntentionalStops = Hub.Config.Recovery.RecoverIntentionalStops,
             MinimumStableUptimeSeconds = Hub.Config.Recovery.MinimumStableUptimeSeconds,
             NotifyOnRecoveryAttempt = Hub.Config.Recovery.NotifyOnRecoveryAttempt,
-            NotifyOnRecoveryFailure = Hub.Config.Recovery.NotifyOnRecoveryFailure
+            NotifyOnRecoveryFailure = Hub.Config.Recovery.NotifyOnRecoveryFailure,
+            RetryUntilBack = Hub.Config.Recovery.RetryUntilBack,
+            RetryUntilBackMaxDelaySeconds = Hub.Config.Recovery.RetryUntilBackMaxDelaySeconds,
+            RestartGameAfterRecovery = Hub.Config.Recovery.RestartGameAfterRecovery
         };
 
         InitializeRecovery(recoveryConfig);

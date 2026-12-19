@@ -19,8 +19,18 @@ public class BotSource<T>(RoutineExecutor<T> Bot) : IDisposable
 
     public bool IsStopping { get; private set; }
 
+    /// <summary>The owner (or the app) asked this bot to stop or pause: the recovery service must not start it again.</summary>
+    public bool StopRequested { get; private set; }
+
+    /// <summary>The last run ended with an error (for example the console became unreachable), not by a stop.</summary>
+    public bool LastRunFaulted { get; private set; }
+
+    /// <summary>The bot was started at least once since the app opened.</summary>
+    public bool HasStarted { get; private set; }
+
     public void Pause()
     {
+        StopRequested = true;
         if (!IsRunning || IsStopping)
             return;
 
@@ -69,6 +79,9 @@ public class BotSource<T>(RoutineExecutor<T> Bot) : IDisposable
         if (IsRunning || IsStopping)
             return;
 
+        StopRequested = false;
+        LastRunFaulted = false;
+        HasStarted = true;
         IsRunning = true;
         Task.Run(async () => await Bot.RunAsync(Source.Token)
             .ContinueWith(ReportFailure, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously)
@@ -77,6 +90,7 @@ public class BotSource<T>(RoutineExecutor<T> Bot) : IDisposable
 
     public void Stop()
     {
+        StopRequested = true;
         if (!IsRunning || IsStopping)
             return;
 
@@ -130,6 +144,7 @@ public class BotSource<T>(RoutineExecutor<T> Bot) : IDisposable
             return;
         }
 
+        LastRunFaulted = true;
         LogUtil.LogError("Bot has crashed!", ident);
 
         if (!string.IsNullOrEmpty(ae.Message))

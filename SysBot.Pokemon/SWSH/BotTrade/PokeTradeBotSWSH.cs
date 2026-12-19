@@ -71,6 +71,13 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
             var sav = await IdentifyTrainer(token).ConfigureAwait(false);
             RecentTrainerCache.SetRecentTrainer(sav);
             await InitializeSessionOffsets(token).ConfigureAwait(false);
+            // Dec 19 2026: back after a crash (Wi-Fi drop): reopen the game so it goes online fresh before trading.
+            if (RestartGameOnStart)
+            {
+                RestartGameOnStart = false;
+                Log("Reconnected after a crash: reopening the game so it goes online fresh.");
+                await RestartGameSWSH(token).ConfigureAwait(false);
+            }
             OnConnectionSuccess();
             Log($"Starting main {nameof(PokeTradeBotSWSH)} loop.");
             await InnerLoop(sav, token).ConfigureAwait(false);

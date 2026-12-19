@@ -68,6 +68,14 @@ public class PokeTradeBotLGPE(PokeTradeHub<PB7> Hub, PokeBotState Config) : Poke
             var sav = await IdentifyTrainer(token).ConfigureAwait(false);
             RecentTrainerCache.SetRecentTrainer(sav);
 
+            // Dec 19 2026: back after a crash (Wi-Fi drop): reopen the game so it goes online fresh before trading.
+            if (RestartGameOnStart)
+            {
+                RestartGameOnStart = false;
+                Log("Reconnected after a crash: reopening the game so it goes online fresh.");
+                await ReOpenGame(Hub.Config, token).ConfigureAwait(false);
+            }
+
             OnConnectionSuccess();
             Log($"Starting main {nameof(PokeTradeBotLGPE)} loop.");
             await InnerLoop(sav, token).ConfigureAwait(false);

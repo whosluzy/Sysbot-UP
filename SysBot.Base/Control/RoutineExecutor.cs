@@ -21,6 +21,22 @@ namespace SysBot.Base
 
         public string LastLogged { get; private set; } = "Not Started";
 
+        /// <summary>
+        /// Set by the recovery service before it restarts a crashed bot: once connected again, trade bots reopen the game
+        /// so it goes online fresh (a Wi-Fi drop leaves the game offline even when the console is back).
+        /// </summary>
+        public bool RestartGameOnStart { get; set; }
+
+        /// <summary>
+        /// Called by the recovery service right before it restarts this bot after a crash.
+        /// </summary>
+        public virtual void PrepareForRecovery(bool restartGame)
+        {
+            RestartGameOnStart = restartGame;
+            if (Connection is SwitchSocket socket)
+                socket.DropConnection();
+        }
+
         public DateTime LastTime { get; private set; } = DateTime.Now;
 
         public abstract string GetSummary();

@@ -42,6 +42,16 @@ public abstract class SwitchSocket : IConsoleConnection
 
     public void InitializeSocket() => Connection = new Socket(Type, Protocol);
 
+    /// <summary>
+    /// Throws away the current socket and makes a new one, so the next <see cref="Connect"/> really connects again.
+    /// A socket that Wi-Fi killed can still report <see cref="Connected"/>, and Connect then skipped connecting.
+    /// </summary>
+    public void DropConnection()
+    {
+        try { Connection.Close(); } catch { /* already gone */ }
+        InitializeSocket();
+    }
+
     public void Log(string message) => LogInfo(message);
 
     public void LogError(string message) => LogUtil.LogError(Label, message);
