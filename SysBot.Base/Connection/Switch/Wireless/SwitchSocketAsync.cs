@@ -32,11 +32,9 @@ public sealed class SwitchSocketAsync : SwitchSocket, ISwitchConnectionAsync
         // Dec 19 2026: this used to skip connecting when the socket still said "connected". After a Wi-Fi drop a dead socket
         // keeps saying that, so a Start or a reboot reused it and crashed at once ("An established connection was aborted").
         // Always open a fresh connection instead.
-        if (Connected)
-        {
-            Log("Replacing the previous connection with a fresh one.");
-            DropConnection();
-        }
+        // A socket that was connected once cannot connect again even after it died (Connected is then false), which made
+        // the first Start after an outage fail with "Failed to connect to device". Always start from a brand-new socket.
+        DropConnection();
 
         Log("Connecting to device...");
         IAsyncResult result = Connection.BeginConnect(Info.IP, Info.Port, null, null);

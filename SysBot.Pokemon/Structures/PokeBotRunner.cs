@@ -102,13 +102,15 @@ public abstract class PokeBotRunner<T> : RecoverableBotRunner<PokeBotState>, IPo
 
     public override void InitializeStart()
     {
+        // Dec 19 2026: StopAll disposes the recovery service, but RunOnce made this return early on every later Start,
+        // so after Stop-all or Restart-all no bot was recovered again until the app was reopened. Bring it back here.
+        if (RecoveryService == null)
+            InitializeRecoveryService();
+
         if (RunOnce)
             return;
 
         AutoLegalityWrapper.EnsureInitialized(Hub.Config.Legality);
-
-        // Initialize recovery service with settings from config
-        InitializeRecoveryService();
 
         AddIntegrations();
         AddTradeBotMonitors();
