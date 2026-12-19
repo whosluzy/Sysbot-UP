@@ -164,9 +164,9 @@ public abstract class PokeBotRunner<T> : RecoverableBotRunner<PokeBotState>, IPo
         int count = Hub.BotSync.Barrier.ParticipantCount;
         if (count != 0)
             Hub.BotSync.Barrier.RemoveParticipants(count);
-            
-        // Dispose recovery service when stopping all bots
-        DisposeRecovery();
+
+        // Dec 19 2026: the recovery service stays alive. Stopped bots are never restarted by it (StopRequested), and
+        // disposing it lost the Discord notification hooks, which are attached once to the first service.
     }
 
     public override void PauseAll()

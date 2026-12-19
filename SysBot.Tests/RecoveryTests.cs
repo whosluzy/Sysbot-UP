@@ -203,6 +203,27 @@ public class RecoveryTests
     }
 
     [Fact]
+    public async Task AReadWithNoAnswerGivesUpInsteadOfHangingForever()
+    {
+        var port = FreePort();
+        var listener = new TcpListener(IPAddress.Loopback, port);
+        listener.Start(); // accepts connections but never answers, like a console that went silent
+        try
+        {
+            var socket = SwitchSocketAsync.CreateInstance(new SwitchConnectionConfig { IP = "127.0.0.1", Port = port, Protocol = SwitchProtocol.WiFi });
+            socket.Connect();
+            var read = socket.PointerAll([0x10], CancellationToken.None);
+            // 30 s read limit, reconnect, the same read asked once more (another 30 s): it must end, not hang.
+            (await Task.WhenAny(read, Task.Delay(TimeSpan.FromSeconds(100)))).Should().Be(read);
+            (await read).Should().Be(0UL, "no answer means \"not resolved\"");
+        }
+        finally
+        {
+            listener.Stop();
+        }
+    }
+
+    [Fact]
     public async Task NeverRestartsABotTheOwnerStopped()
     {
         var port = FreePort();

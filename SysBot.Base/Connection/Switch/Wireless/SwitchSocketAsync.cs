@@ -267,6 +267,7 @@ public sealed class SwitchSocketAsync : SwitchSocket, ISwitchConnectionAsync
     // down. Now a dropped connection is reconnected in place and the same read is asked once more.
     private const int ReconnectTries = 12;
     private const int ReconnectDelayMs = 5_000;
+    private const int ReadTimeoutSeconds = 30;
     private readonly SemaphoreSlim _reconnectLock = new(1, 1);
     private bool _dropped;
 
@@ -351,12 +352,25 @@ public sealed class SwitchSocketAsync : SwitchSocket, ISwitchConnectionAsync
 
             int totalRead = 0;
 
+            // Dec 19 2026: a reply that never comes (Wi-Fi gone after the request was delivered) left the bot waiting forever,
+            // neither trading nor crashed, so recovery never acted. Every reply here is small and comes in well under a
+            // second; after ReadTimeoutSeconds the connection is treated as dropped and reconnected like any other drop.
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+            timeout.CancelAfter(TimeSpan.FromSeconds(ReadTimeoutSeconds));
+
             while (totalRead < size)
             {
-                int read = await Connection.ReceiveAsync(
-                    mem.Slice(totalRead),
-                    token
-                ).ConfigureAwait(false);
+                int read;
+                try
+                {
+                    read = await Connection.ReceiveAsync(mem.Slice(totalRead), timeout.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                {
+                    LogError($"ReadBytesFromCmdAsync: no answer from the console in {ReadTimeoutSeconds} s. Treating the connection as dropped.");
+                    _dropped = true;
+                    return Array.Empty<byte>();
+                }
 
                 // Socket closed or no data available
                 if (read == 0)
