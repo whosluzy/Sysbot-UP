@@ -79,6 +79,8 @@ public sealed class SwitchSocketAsync : SwitchSocket, ISwitchConnectionAsync
     public async Task<ulong> GetHeapBaseAsync(CancellationToken token)
     {
         var baseBytes = await ReadBytesFromCmdAsync(SwitchCommand.GetHeapBase(), sizeof(ulong), token).ConfigureAwait(false);
+        if (baseBytes.Length < sizeof(ulong))
+            throw new System.IO.IOException("The console didn't answer the heap base read (connection dropped).");
         Array.Reverse(baseBytes, 0, 8);
         return BitConverter.ToUInt64(baseBytes, 0);
     }
@@ -86,6 +88,8 @@ public sealed class SwitchSocketAsync : SwitchSocket, ISwitchConnectionAsync
     public async Task<ulong> GetMainNsoBaseAsync(CancellationToken token)
     {
         byte[] baseBytes = await ReadBytesFromCmdAsync(SwitchCommand.GetMainNsoBase(), sizeof(ulong), token).ConfigureAwait(false);
+        if (baseBytes.Length < sizeof(ulong))
+            throw new System.IO.IOException("The console didn't answer the main base read (connection dropped).");
         Array.Reverse(baseBytes, 0, 8);
         return BitConverter.ToUInt64(baseBytes, 0);
     }
@@ -122,6 +126,8 @@ public sealed class SwitchSocketAsync : SwitchSocket, ISwitchConnectionAsync
     public async Task<ulong> PointerAll(IEnumerable<long> jumps, CancellationToken token)
     {
         var offsetBytes = await ReadBytesFromCmdAsync(SwitchCommand.PointerAll(jumps), sizeof(ulong), token).ConfigureAwait(false);
+        if (offsetBytes.Length < sizeof(ulong))
+            return 0; // no answer (the console dropped the connection): "not resolved", callers wait and ask again
         Array.Reverse(offsetBytes, 0, 8);
         return BitConverter.ToUInt64(offsetBytes, 0);
     }
@@ -139,6 +145,8 @@ public sealed class SwitchSocketAsync : SwitchSocket, ISwitchConnectionAsync
     public async Task<ulong> PointerRelative(IEnumerable<long> jumps, CancellationToken token)
     {
         var offsetBytes = await ReadBytesFromCmdAsync(SwitchCommand.PointerRelative(jumps), sizeof(ulong), token).ConfigureAwait(false);
+        if (offsetBytes.Length < sizeof(ulong))
+            return 0; // no answer (the console dropped the connection): "not resolved"
         Array.Reverse(offsetBytes, 0, 8);
         return BitConverter.ToUInt64(offsetBytes, 0);
     }
@@ -252,7 +260,60 @@ public sealed class SwitchSocketAsync : SwitchSocket, ISwitchConnectionAsync
         return result;
     }
 
+    // Dec 19 2026 (owner: "Fix this sysbot up issue"): while the game is closed and reopened the console sometimes drops
+    // the Wi-Fi connection. The read then got 0 bytes, returned an empty array, and PointerAll crashed the bot on it
+    // ("Offset and length were out of bounds"); after a few of those the recovery service gave up and the bot stayed
+    // down. Now a dropped connection is reconnected in place and the same read is asked once more.
+    private const int ReconnectTries = 12;
+    private const int ReconnectDelayMs = 5_000;
+    private readonly SemaphoreSlim _reconnectLock = new(1, 1);
+    private bool _dropped;
+
     private async Task<byte[]> ReadBytesFromCmdAsync(byte[] cmd, int length, CancellationToken token)
+    {
+        _dropped = false;
+        var result = await ReadBytesFromCmdOnceAsync(cmd, length, token).ConfigureAwait(false);
+        if (!_dropped || length == 0)
+            return result;
+        if (!await ReconnectAsync(token).ConfigureAwait(false))
+            return result;
+        _dropped = false;
+        return await ReadBytesFromCmdOnceAsync(cmd, length, token).ConfigureAwait(false);
+    }
+
+    /// <summary>Opens a new connection to the console after it dropped the old one (same setup as a fresh start).</summary>
+    private async Task<bool> ReconnectAsync(CancellationToken token)
+    {
+        await _reconnectLock.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            for (int i = 1; i <= ReconnectTries; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                try
+                {
+                    try { Connection.Close(); } catch { /* already gone */ }
+                    InitializeSocket();
+                    Connect();
+                    await SendAsync(SwitchCommand.Configure(SwitchConfigureParameter.echoCommands, 0), token).ConfigureAwait(false);
+                    Log($"Reconnected to the console after it dropped the connection (try {i}).");
+                    return true;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    LogError($"Reconnect try {i}/{ReconnectTries} failed: {ex.Message}");
+                    await Task.Delay(ReconnectDelayMs, token).ConfigureAwait(false);
+                }
+            }
+            return false;
+        }
+        finally
+        {
+            _reconnectLock.Release();
+        }
+    }
+
+    private async Task<byte[]> ReadBytesFromCmdOnceAsync(byte[] cmd, int length, CancellationToken token)
     {
         // Validate input parameters
         if (length < 0)
@@ -304,6 +365,7 @@ public sealed class SwitchSocketAsync : SwitchSocket, ISwitchConnectionAsync
                         $"Expected {size}, received {totalRead}. Aborting read."
                     );
 
+                    _dropped = true;
                     return Array.Empty<byte>();
                 }
 
@@ -325,6 +387,7 @@ public sealed class SwitchSocketAsync : SwitchSocket, ISwitchConnectionAsync
 
             // Reset the socket connection to recover from socket errors
             InitializeSocket();
+            _dropped = true;
             return Array.Empty<byte>();
         }
         catch (Exception ex) when (ex is ArgumentOutOfRangeException || ex is InvalidOperationException)
