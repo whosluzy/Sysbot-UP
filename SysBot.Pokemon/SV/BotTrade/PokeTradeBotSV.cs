@@ -1418,16 +1418,28 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
         UpdateBarrier(poke.IsSynchronized);
         poke.TradeInitialize(this);
 
-        // Handle connection and portal entry
-        if (!await EnsureConnectedAndInPortal(token).ConfigureAwait(false))
+        // Dec 21 2026 (owner screenshot): the drop check ran at the start of EnsureConnectedAndInPortal, but the console
+        // dropped a moment later (during the online check), reconnected, and the bot went into Link Trade while offline,
+        // wasting a customer's turn; the restart only came at the next trade. Check again before Link Trade and after
+        // the code is entered: if a drop happened, go around again (EnsureConnectedAndInPortal restarts the game first).
+        for (int attempt = 0; ; attempt++)
         {
-            return PokeTradeResult.RecoverStart;
-        }
+            // Handle connection and portal entry
+            if (!await EnsureConnectedAndInPortal(token).ConfigureAwait(false))
+            {
+                return PokeTradeResult.RecoverStart;
+            }
+            if (attempt < 2 && SwitchConnection.ConnectionDrops != SeenConnectionDrops)
+                continue;
 
-        // Enter Link Trade and code
-        if (!await EnterLinkTradeAndCode(poke, poke.Code, token).ConfigureAwait(false))
-        {
-            return PokeTradeResult.RecoverStart;
+            // Enter Link Trade and code
+            if (!await EnterLinkTradeAndCode(poke, poke.Code, token).ConfigureAwait(false))
+            {
+                return PokeTradeResult.RecoverStart;
+            }
+            if (attempt < 2 && SwitchConnection.ConnectionDrops != SeenConnectionDrops)
+                continue;
+            break;
         }
 
         StartFromOverworld = false;
