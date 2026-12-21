@@ -534,6 +534,7 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
             var (detail, priority) = GetTradeData(type);
             if (detail is null)
             {
+                await RestartIfConnectionDropped(token).ConfigureAwait(false); // refresh right away, not when the next customer comes
                 await WaitForQueueStep(waitCounter++, token).ConfigureAwait(false);
                 continue;
             }
