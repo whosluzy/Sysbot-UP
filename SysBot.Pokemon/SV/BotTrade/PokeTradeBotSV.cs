@@ -112,6 +112,7 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
             }
 
             await InitializeSessionOffsets(token).ConfigureAwait(false);
+            SeenConnectionDrops = SwitchConnection.ConnectionDrops; // the game was just reopened, earlier drops don't matter
             OnConnectionSuccess();
 
             // Force the bot to go through all the motions again on its first pass.
@@ -1437,8 +1438,26 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
         return await PerformNonBatchTrade(sav, poke, token).ConfigureAwait(false);
     }
 
+    // Dec 20 2026 (owner screenshot: after a drop the bot reconnected but "was offline in link trade making it unusable"):
+    // when the console's Wi-Fi drops, the bot reconnects to the console, but the game has lost its online session while
+    // its memory still says "online", so the online check passed and the bot searched in Link Trade while offline.
+    // A drop now restarts the game (a freshly opened game starts offline), and the Portal step then connects it online.
+    private int SeenConnectionDrops;
+
+    private async Task RestartIfConnectionDropped(CancellationToken token)
+    {
+        if (SwitchConnection.ConnectionDrops == SeenConnectionDrops)
+            return;
+        Log("The console dropped its connection since the last check. Restarting the game so it goes back online cleanly.");
+        await RestartGameSV(token).ConfigureAwait(false);
+        SeenConnectionDrops = SwitchConnection.ConnectionDrops; // drops while the game reopened are covered by this restart
+        StartFromOverworld = true;
+    }
+
     private async Task<bool> EnsureConnectedAndInPortal(CancellationToken token)
     {
+        await RestartIfConnectionDropped(token).ConfigureAwait(false);
+
         // StartFromOverworld can be true on first pass or if something went wrong last trade.
         if (StartFromOverworld && !await IsOnOverworld(OverworldOffset, token).ConfigureAwait(false))
             await RecoverToOverworld(token).ConfigureAwait(false);

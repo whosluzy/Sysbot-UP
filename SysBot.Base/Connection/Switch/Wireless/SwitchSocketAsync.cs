@@ -271,12 +271,15 @@ public sealed class SwitchSocketAsync : SwitchSocket, ISwitchConnectionAsync
     private readonly SemaphoreSlim _reconnectLock = new(1, 1);
     private bool _dropped;
 
+    public int ConnectionDrops { get; private set; }
+
     private async Task<byte[]> ReadBytesFromCmdAsync(byte[] cmd, int length, CancellationToken token)
     {
         _dropped = false;
         var result = await ReadBytesFromCmdOnceAsync(cmd, length, token).ConfigureAwait(false);
         if (!_dropped || length == 0)
             return result;
+        ConnectionDrops++;
         if (!await ReconnectAsync(token).ConfigureAwait(false))
             return result;
         _dropped = false;

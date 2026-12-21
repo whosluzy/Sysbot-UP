@@ -9,6 +9,10 @@ namespace SysBot.Base;
 /// </summary>
 public interface ISwitchConnectionAsync : IConsoleConnectionAsync
 {
+    /// <summary>How many times the console dropped the connection mid-read and it was reopened in place. The game loses
+    /// its online session when that happens even though its memory can still say "online".</summary>
+    int ConnectionDrops => 0;
+
     Task<string> GetBotbaseVersion(CancellationToken token);
 
     Task<string> GetGameInfo(string info, CancellationToken token);
