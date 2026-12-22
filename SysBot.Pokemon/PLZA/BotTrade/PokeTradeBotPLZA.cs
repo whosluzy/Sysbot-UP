@@ -138,6 +138,10 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
                 await RestartGamePLZA(token).ConfigureAwait(false);
             }
 
+            // A drop nobody handled yet (the bot was stopped before the check, or it happened while starting): the game
+            // may say "online" while it is not. Reopen it now; with no pending drop this does nothing.
+            await RestartIfConnectionDropped(token).ConfigureAwait(false);
+
             Log("Initializing bot...");
             if (!await CheckIfOnOverworld(token).ConfigureAwait(false))
             {
@@ -175,6 +179,7 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
         await Task.Delay(2_000, t).ConfigureAwait(false);
         await ReOpenGame(Hub.Config, t).ConfigureAwait(false);
         _cachedBoxOffset = null; // Invalidate box offset cache after reboot
+        SeenConnectionDrops = SwitchConnection.ConnectionDrops; // the game was just reopened, earlier drops don't matter
         await HardStop().ConfigureAwait(false);
         await Task.Delay(2_000, t).ConfigureAwait(false);
         if (!t.IsCancellationRequested)
@@ -575,6 +580,11 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
             var (detail, priority) = GetTradeData(type);
             if (detail is null)
             {
+                // A drop is only noticed when the bot reads from the console, and an idle bot reads nothing:
+                // do one small read every 30 seconds so a drop is found now, not when the next customer comes.
+                if (waitCounter % IdleDropProbeSeconds == IdleDropProbeSeconds - 1)
+                    await IsConnected(token).ConfigureAwait(false);
+                await RestartIfConnectionDropped(token).ConfigureAwait(false); // refresh right away, not when the next customer comes
                 await WaitForQueueStep(waitCounter++, token).ConfigureAwait(false);
                 continue;
             }
@@ -795,6 +805,9 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
                 var protocol = Config.Connection.Protocol;
                 if (!await TryReconnect(attempts, delay, protocol, token).ConfigureAwait(false))
                     return;
+                // This reconnect is a drop too, but it is not counted: make the next check restart the game.
+                if (protocol is SwitchProtocol.WiFi)
+                    SeenConnectionDrops = -1;
 
                 // Invalidate cached pointers after reconnection - game state may have changed
                 _cachedBoxOffset = null;
@@ -1166,32 +1179,54 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
         poke.TradeInitialize(this);
         Hub.Config.Stream.EndEnterCode(this);
 
-        // Handle connection and portal entry FIRST
-        if (!await EnsureConnectedAndInPortal(token).ConfigureAwait(false))
+        // The drop check runs at the start of EnsureConnectedAndInPortal, but the console can drop a moment later
+        // (while going online or entering the code) and reconnect, and the bot would then search while offline and
+        // waste the customer's turn. Check again after going online and right before the search: if a drop happened,
+        // go around again (EnsureConnectedAndInPortal restarts the game first). No partner is connected at this point.
+        for (int attempt = 0; ; attempt++)
         {
-            return PokeTradeResult.RecoverStart;
-        }
+            // Handle connection and portal entry FIRST
+            if (!await EnsureConnectedAndInPortal(token).ConfigureAwait(false))
+            {
+                return PokeTradeResult.RecoverStart;
+            }
+            if (SwitchConnection.ConnectionDrops != SeenConnectionDrops)
+            {
+                if (attempt < MaxDropGoArounds)
+                    continue;
+                return RequeueAfterRepeatedDrops();
+            }
 
-        // Enter Link Trade and code
-        var result = await EnterLinkTradeAndCode(poke, poke.Code, token).ConfigureAwait(false);
+            // Enter Link Trade and code
+            var result = await EnterLinkTradeAndCode(poke, poke.Code, token).ConfigureAwait(false);
 
-        if (result == LinkCodeEntryResult.VerificationFailedMismatch)
-        {
-            // Code didn't match - something went wrong, restart game
-            Log("Code verification failed. Restarting game...");
-            SetTradeState(TradeState.Failed);
-            await RestartGamePLZA(token).ConfigureAwait(false);
-            return PokeTradeResult.RecoverStart;
-        }
+            if (result == LinkCodeEntryResult.VerificationFailedMismatch)
+            {
+                // Code didn't match - something went wrong, restart game
+                Log("Code verification failed. Restarting game...");
+                SetTradeState(TradeState.Failed);
+                await RestartGamePLZA(token).ConfigureAwait(false);
+                return PokeTradeResult.RecoverStart;
+            }
 
-        // Inject Pokemon AFTER code verification succeeds and BEFORE searching
-        var toSend = poke.TradeData;
-        if (toSend.Species != 0)
-        {
-            Log("Injected requested Pokémon into B1S1. ");
-            SetTradeState(TradeState.EnteringCode);
-            var offset = await GetBoxStartOffset(token).ConfigureAwait(false);
-            await SetBoxPokemonAbsolute(offset, toSend, token, sav).ConfigureAwait(false);
+            // Inject Pokemon AFTER code verification succeeds and BEFORE searching
+            var toSend = poke.TradeData;
+            if (toSend.Species != 0)
+            {
+                Log("Injected requested Pokémon into B1S1. ");
+                SetTradeState(TradeState.EnteringCode);
+                var offset = await GetBoxStartOffset(token).ConfigureAwait(false);
+                await SetBoxPokemonAbsolute(offset, toSend, token, sav).ConfigureAwait(false);
+            }
+
+            // Last point before the search starts.
+            if (SwitchConnection.ConnectionDrops != SeenConnectionDrops)
+            {
+                if (attempt < MaxDropGoArounds)
+                    continue;
+                return RequeueAfterRepeatedDrops();
+            }
+            break;
         }
 
         StartFromOverworld = false;
@@ -1203,8 +1238,37 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
         return await PerformNonBatchTrade(sav, poke, token).ConfigureAwait(false);
     }
 
+    // When the console's Wi-Fi drops, the bot reconnects to the console, but the game has lost its online session while
+    // its memory can still say "online", so the online check passes and the bot searches in Link Trade while offline.
+    // A drop restarts the game (a freshly opened game starts offline), and the X-Menu step then connects it online.
+    // Only called before the search starts and while idle, never once a partner is connected.
+    private int SeenConnectionDrops;
+    private const int MaxDropGoArounds = 2;
+    private const int IdleDropProbeSeconds = 30;
+
+    private async Task RestartIfConnectionDropped(CancellationToken token)
+    {
+        if (SwitchConnection.ConnectionDrops == SeenConnectionDrops)
+            return;
+        Log("The console dropped its connection since the last check. Restarting the game so it goes back online cleanly.");
+        await RestartGamePLZA(token).ConfigureAwait(false); // clears the box offset cache and records the drop count once the game is open
+        StartFromOverworld = true;
+    }
+
+    // Still dropping after the go-arounds: don't search offline. RecoverStart requeues the trade (no penalty for the
+    // user); the pending drop restarts the game at the next check (idle or next trade).
+    private PokeTradeResult RequeueAfterRepeatedDrops()
+    {
+        Log("The console keeps dropping its connection. Not searching while offline; this trade will be requeued.");
+        SetTradeState(TradeState.Failed);
+        StartFromOverworld = true;
+        return PokeTradeResult.RecoverStart;
+    }
+
     private async Task<bool> EnsureConnectedAndInPortal(CancellationToken token)
     {
+        await RestartIfConnectionDropped(token).ConfigureAwait(false);
+
         if (StartFromOverworld)
         {
             if (!await CheckIfOnOverworld(token).ConfigureAwait(false))
@@ -1632,6 +1696,10 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
     {
         await ReOpenGame(Hub.Config, token).ConfigureAwait(false);
         _cachedBoxOffset = null; // Invalidate box offset cache after restart
+
+        // The game was just reopened (it starts offline): drops up to here are covered by this restart.
+        // Recorded before the soft ban step below, which goes online, so a drop during it is still noticed.
+        SeenConnectionDrops = SwitchConnection.ConnectionDrops;
 
         // If we were connected to a partner before restart, prevent soft ban
         if (_wasConnectedToPartner)

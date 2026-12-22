@@ -936,6 +936,9 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
                 var protocol = Config.Connection.Protocol;
                 if (!await TryReconnect(attempts, delay, protocol, token).ConfigureAwait(false))
                     return;
+                // This reconnect is a drop too, but it is not counted: make the next check restart the game.
+                if (protocol is SwitchProtocol.WiFi)
+                    SeenConnectionDrops = -1;
             }
         }
     }

@@ -76,6 +76,7 @@ public class PokeTradeBotLGPE(PokeTradeHub<PB7> Hub, PokeBotState Config) : Poke
                 await ReOpenGame(Hub.Config, token).ConfigureAwait(false);
             }
 
+            SeenConnectionDrops = SwitchConnection.ConnectionDrops; // the bot just started, earlier drops don't matter
             OnConnectionSuccess();
             Log($"Starting main {nameof(PokeTradeBotLGPE)} loop.");
             await InnerLoop(sav, token).ConfigureAwait(false);
@@ -115,6 +116,24 @@ public class PokeTradeBotLGPE(PokeTradeHub<PB7> Hub, PokeBotState Config) : Poke
 
         await CloseGame(config, token).ConfigureAwait(false);
         await StartGame(config, token).ConfigureAwait(false);
+        SeenConnectionDrops = SwitchConnection.ConnectionDrops; // the game was just reopened, earlier drops don't matter
+    }
+
+    // When the console's Wi-Fi drops, the bot reconnects to the console, but the game has lost its online session,
+    // so the bot would search for a partner while offline and waste a customer's turn.
+    // A drop now restarts the game (a freshly opened game starts offline) and Faraway Connection connects it fresh.
+    // Only checked before searching and while idle, never once a partner is found.
+    private int SeenConnectionDrops;
+
+    private bool ConnectionDropped => SwitchConnection.ConnectionDrops != SeenConnectionDrops;
+
+    private async Task RestartIfConnectionDropped(CancellationToken token)
+    {
+        if (!ConnectionDropped)
+            return;
+        Log("The console dropped its connection since the last check. Restarting the game so it goes back online cleanly.");
+        await RestartGameLGPE(Hub.Config, token).ConfigureAwait(false);
+        SeenConnectionDrops = SwitchConnection.ConnectionDrops; // drops while the game reopened are covered by this restart
     }
 
     private async Task InnerLoop(SAV7b sav, CancellationToken token)
@@ -163,6 +182,7 @@ public class PokeTradeBotLGPE(PokeTradeHub<PB7> Hub, PokeBotState Config) : Poke
             var (detail, priority) = GetTradeData(type);
             if (detail is null)
             {
+                await RestartIfConnectionDropped(token).ConfigureAwait(false); // refresh right away, not when the next customer comes
                 await WaitForQueueStep(waitCounter++, token).ConfigureAwait(false);
                 continue;
             }
@@ -274,63 +294,87 @@ public class PokeTradeBotLGPE(PokeTradeHub<PB7> Hub, PokeBotState Config) : Poke
                 }
             }
         }
-        if (toSend.Species != 0)
-            await WriteBoxPokemon(toSend, 0, 0, token);
-        if (!await IsOnOverworldStandard(token))
-        {
-            await ExitTrade(true, token).ConfigureAwait(false);
-            return PokeTradeResult.RecoverStart;
-        }
-        await Click(X, 2000, token).ConfigureAwait(false);
-        Log("Opening Menu...");
-        TradeProgressChanged?.Invoke(5);
 
-        while (BitConverter.ToUInt16(await SwitchConnection.ReadBytesMainAsync(ScreenOff, 4, token), 0) != menuscreen)
+        // Check for a drop before the menu steps, after going online and after the code is entered.
+        // If one happened, go around again (max 2 times): restart the game and redo the steps instead of searching offline.
+        for (int attempt = 0; ; attempt++)
         {
-            await Click(B, 2000, token);
-            await Click(X, 2000, token);
-        }
-        Log("Selecting Communicate...");
-        TradeProgressChanged?.Invoke(11);
+            await RestartIfConnectionDropped(token).ConfigureAwait(false);
 
-        await SetStick(SwitchStick.RIGHT, 30000, 0, 0, token).ConfigureAwait(false);
-        await SetStick(SwitchStick.RIGHT, 0, 0, 0, token).ConfigureAwait(false);
-        while (BitConverter.ToUInt16(await SwitchConnection.ReadBytesMainAsync(ScreenOff, 2, token), 0) == menuscreen || BitConverter.ToUInt16(await SwitchConnection.ReadBytesMainAsync(ScreenOff, 4, token), 0) == waitingtotradescreen)
-        {
-            await Click(A, 1000, token);
-            if (BitConverter.ToUInt16(await SwitchConnection.ReadBytesMainAsync(ScreenOff, 2, token), 0) == savescreen || BitConverter.ToUInt16(await SwitchConnection.ReadBytesMainAsync(ScreenOff, 2, token), 0) == savescreen2)
+            // Written inside the loop: a restarted game reloads its boxes, which removes the injected Pokemon.
+            if (toSend.Species != 0)
+                await WriteBoxPokemon(toSend, 0, 0, token);
+            if (!await IsOnOverworldStandard(token))
             {
-                while (!await IsOnOverworldStandard(token))
-                {
-                    await Click(B, 1000, token);
-                }
-                await Click(X, 2000, token).ConfigureAwait(false);
-                Log("Opening Menu...");
-                TradeProgressChanged?.Invoke(5);
-
-                while (BitConverter.ToUInt16(await SwitchConnection.ReadBytesMainAsync(ScreenOff, 4, token), 0) != menuscreen)
-                {
-                    await Click(B, 2000, token);
-                    await Click(X, 2000, token);
-                }
-                Log("Selecting Communicate...");
-                TradeProgressChanged?.Invoke(11);
-
-                await SetStick(SwitchStick.RIGHT, 30000, 0, 0, token).ConfigureAwait(false);
-                await SetStick(SwitchStick.RIGHT, 0, 0, 0, token).ConfigureAwait(false);
+                await ExitTrade(true, token).ConfigureAwait(false);
+                return PokeTradeResult.RecoverStart;
             }
+            await Click(X, 2000, token).ConfigureAwait(false);
+            Log("Opening Menu...");
+            TradeProgressChanged?.Invoke(5);
+
+            while (BitConverter.ToUInt16(await SwitchConnection.ReadBytesMainAsync(ScreenOff, 4, token), 0) != menuscreen)
+            {
+                await Click(B, 2000, token);
+                await Click(X, 2000, token);
+            }
+            Log("Selecting Communicate...");
+            TradeProgressChanged?.Invoke(11);
+
+            await SetStick(SwitchStick.RIGHT, 30000, 0, 0, token).ConfigureAwait(false);
+            await SetStick(SwitchStick.RIGHT, 0, 0, 0, token).ConfigureAwait(false);
+            while (BitConverter.ToUInt16(await SwitchConnection.ReadBytesMainAsync(ScreenOff, 2, token), 0) == menuscreen || BitConverter.ToUInt16(await SwitchConnection.ReadBytesMainAsync(ScreenOff, 4, token), 0) == waitingtotradescreen)
+            {
+                await Click(A, 1000, token);
+                if (BitConverter.ToUInt16(await SwitchConnection.ReadBytesMainAsync(ScreenOff, 2, token), 0) == savescreen || BitConverter.ToUInt16(await SwitchConnection.ReadBytesMainAsync(ScreenOff, 2, token), 0) == savescreen2)
+                {
+                    while (!await IsOnOverworldStandard(token))
+                    {
+                        await Click(B, 1000, token);
+                    }
+                    await Click(X, 2000, token).ConfigureAwait(false);
+                    Log("Opening Menu...");
+                    TradeProgressChanged?.Invoke(5);
+
+                    while (BitConverter.ToUInt16(await SwitchConnection.ReadBytesMainAsync(ScreenOff, 4, token), 0) != menuscreen)
+                    {
+                        await Click(B, 2000, token);
+                        await Click(X, 2000, token);
+                    }
+                    Log("Selecting Communicate...");
+                    TradeProgressChanged?.Invoke(11);
+
+                    await SetStick(SwitchStick.RIGHT, 30000, 0, 0, token).ConfigureAwait(false);
+                    await SetStick(SwitchStick.RIGHT, 0, 0, 0, token).ConfigureAwait(false);
+                }
+            }
+            await Task.Delay(2000, token).ConfigureAwait(false);
+            Log("Selecting Faraway Connection...");
+            TradeProgressChanged?.Invoke(16);
+
+
+            await SetStick(SwitchStick.RIGHT, 0, -30000, 0, token).ConfigureAwait(false);
+            await SetStick(SwitchStick.RIGHT, 0, 0, 0, token).ConfigureAwait(false);
+            await Click(A, 10000, token).ConfigureAwait(false);
+            await IsOnOverworldStandard(token).ConfigureAwait(false); // a drop is only noticed on a read, so read once before checking
+            if (attempt < 2 && ConnectionDropped)
+            {
+                Log("The console dropped its connection while going online. Starting over instead of searching offline.");
+                continue;
+            }
+
+            await Click(A, 1000, token).ConfigureAwait(false);
+            await EnterLinkCodeLG(poke, token);
+            await IsOnOverworldStandard(token).ConfigureAwait(false); // same: the code entry only sends buttons
+            if (attempt < 2 && ConnectionDropped)
+            {
+                Log("The console dropped its connection while entering the code. Starting over instead of searching offline.");
+                Hub.Config.Stream.EndEnterCode(this);
+                continue;
+            }
+            break;
         }
-        await Task.Delay(2000, token).ConfigureAwait(false);
-        Log("Selecting Faraway Connection...");
-        TradeProgressChanged?.Invoke(16);
 
-
-        await SetStick(SwitchStick.RIGHT, 0, -30000, 0, token).ConfigureAwait(false);
-        await SetStick(SwitchStick.RIGHT, 0, 0, 0, token).ConfigureAwait(false);
-        await Click(A, 10000, token).ConfigureAwait(false);
-
-        await Click(A, 1000, token).ConfigureAwait(false);
-        await EnterLinkCodeLG(poke, token);
         poke.TradeSearching(this);
         Log($"Searching for user {poke.Trainer.TrainerName}");
         TradeProgressChanged?.Invoke(48);
@@ -854,6 +898,7 @@ public class PokeTradeBotLGPE(PokeTradeHub<PB7> Hub, PokeBotState Config) : Poke
                 TradeProgressChanged?.Invoke(0);
 
                 await RestartGameLGPE(Hub.Config, token).ConfigureAwait(false);
+                SeenConnectionDrops = SwitchConnection.ConnectionDrops; // the game was just reopened, earlier drops don't matter
                 return;
             }
 

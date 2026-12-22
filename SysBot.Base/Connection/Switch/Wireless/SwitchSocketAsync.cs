@@ -280,8 +280,10 @@ public sealed class SwitchSocketAsync : SwitchSocket, ISwitchConnectionAsync
         if (!_dropped || length == 0)
             return result;
         ConnectionDrops++;
+        // The console did not come back: report a connection error (the bot's own reconnect routine takes over),
+        // not an empty answer that callers would trip over.
         if (!await ReconnectAsync(token).ConfigureAwait(false))
-            return result;
+            throw new SocketException((int)SocketError.NotConnected);
         _dropped = false;
         return await ReadBytesFromCmdOnceAsync(cmd, length, token).ConfigureAwait(false);
     }
@@ -330,7 +332,19 @@ public sealed class SwitchSocketAsync : SwitchSocket, ISwitchConnectionAsync
         if (length == 0)
             return Array.Empty<byte>();
 
-        await SendAsync(cmd, token).ConfigureAwait(false);
+        // A connection that is already dead fails on the request, before any answer is read. Count that as a drop too
+        // (it used to escape as an exception and was never counted, so no game bot restarted its game for it).
+        try
+        {
+            await SendAsync(cmd, token).ConfigureAwait(false);
+        }
+        catch (SocketException ex)
+        {
+            LogError($"Socket error sending a read request: {ex.Message} (Code: {ex.SocketErrorCode}). Treating the connection as dropped.");
+            InitializeSocket();
+            _dropped = true;
+            return Array.Empty<byte>();
+        }
 
         // Each byte is returned as two ASCII hex chars + newline
         var size = (length * 2) + 1;

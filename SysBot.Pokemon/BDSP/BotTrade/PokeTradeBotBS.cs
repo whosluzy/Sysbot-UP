@@ -123,6 +123,7 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
                 await RestartGameBDSP(token).ConfigureAwait(false);
             }
             await RestartGameIfCantLeaveUnionRoom(token).ConfigureAwait(false);
+            SeenConnectionDrops = SwitchConnection.ConnectionDrops; // the bot is starting fresh, earlier drops don't matter
             OnConnectionSuccess();
             Log($"Starting main {nameof(PokeTradeBotBS)} loop.");
             await InnerLoop(sav, token).ConfigureAwait(false);
@@ -410,11 +411,14 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
             var (detail, priority) = GetTradeData(type);
             if (detail is null)
             {
+                await RestartIfConnectionDropped(token).ConfigureAwait(false); // refresh right away, not when the next customer comes
                 await WaitForQueueStep(waitCounter++, token).ConfigureAwait(false);
                 continue;
             }
             waitCounter = 0;
 
+            // No drop check here: the customer is already out of the queue, and an error in a restart at this point
+            // would lose their turn. The trade itself checks first thing, where an error requeues them.
             if (detail.Type != PokeTradeType.Random || !Hub.Config.Distribution.RemainInUnionRoomBDSP)
                 await RestartGameIfCantLeaveUnionRoom(token).ConfigureAwait(false);
 
@@ -905,6 +909,9 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
                 var protocol = Config.Connection.Protocol;
                 if (!await TryReconnect(attempts, delay, protocol, token).ConfigureAwait(false))
                     return;
+                // This reconnect is a drop too, but it is not counted: make the next check restart the game.
+                if (protocol is SwitchProtocol.WiFi)
+                    SeenConnectionDrops = -1;
             }
         }
     }
@@ -928,6 +935,8 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
         poke.TradeInitialize(this);
         Hub.Config.Stream.EndEnterCode(this);
 
+        await RestartIfConnectionDropped(token).ConfigureAwait(false);
+
         var distroRemainInRoom = poke.Type == PokeTradeType.Random && Hub.Config.Distribution.RemainInUnionRoomBDSP;
 
         // If we weren't supposed to remain and started out in the Union Room, ensure we're out of the box.
@@ -937,21 +946,40 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
                 return PokeTradeResult.RecoverReturnOverworld;
         }
 
-        if (await CheckIfSoftBanned(SoftBanOffset, token).ConfigureAwait(false))
-            await UnSoftBan(token).ConfigureAwait(false);
-
         var toSend = poke.TradeData;
-        if (toSend.Species != 0)
-        {
-            await SetBoxPokemonAbsolute(BoxStartOffset, toSend, token, sav).ConfigureAwait(false);
-        }
 
-        // Enter Union Room. Shouldn't do anything if we're already there.
-        if (!await EnterUnionRoomWithCode(poke.Type, poke.Code, token).ConfigureAwait(false))
+        // Going online and entering the code is one step here (EnterUnionRoomWithCode). If the console dropped during
+        // it, the game is offline: restart and go around again (max 2) instead of searching for the partner offline.
+        for (int attempt = 0; ; attempt++)
         {
-            // We don't know how far we made it in, so restart the game to be safe.
-            await RestartGameBDSP(token).ConfigureAwait(false);
-            return PokeTradeResult.RecoverEnterUnionRoom;
+            await RestartIfConnectionDropped(token).ConfigureAwait(false);
+
+            if (await CheckIfSoftBanned(SoftBanOffset, token).ConfigureAwait(false))
+                await UnSoftBan(token).ConfigureAwait(false);
+
+            if (toSend.Species != 0)
+            {
+                await SetBoxPokemonAbsolute(BoxStartOffset, toSend, token, sav).ConfigureAwait(false);
+            }
+
+            // Enter Union Room. Shouldn't do anything if we're already there.
+            var entered = await EnterUnionRoomWithCode(poke.Type, poke.Code, token).ConfigureAwait(false);
+            if (token.IsCancellationRequested) return PokeTradeResult.RoutineCancel;
+            var dropped = SwitchConnection.ConnectionDrops != SeenConnectionDrops;
+            if (!entered)
+            {
+                // We don't know how far we made it in, so restart the game to be safe.
+                await RestartGameBDSP(token).ConfigureAwait(false);
+                if (dropped && attempt < 2)
+                {
+                    Log("The console dropped its connection while entering the Union Room. Trying again.");
+                    continue;
+                }
+                return PokeTradeResult.RecoverEnterUnionRoom;
+            }
+            if (dropped && attempt < 2)
+                continue;
+            break;
         }
         await RequestUnionRoomTrade(token).ConfigureAwait(false);
         poke.TradeSearching(this);
@@ -1260,14 +1288,36 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
         poke.TradeInitialize(this);
         Hub.Config.Stream.EndEnterCode(this);
 
-        if (await CheckIfSoftBanned(SoftBanOffset, token).ConfigureAwait(false))
-            await UnSoftBan(token).ConfigureAwait(false);
-
-        if (!await EnterUnionRoomWithCode(poke.Type, poke.Code, token).ConfigureAwait(false))
+        // Same go-around as the single trade: a drop while going online means restart and enter again (max 2).
+        for (int attempt = 0; ; attempt++)
         {
-            SendCollectedPokemonAndCleanup();
-            await RestartGameBDSP(token).ConfigureAwait(false);
-            return PokeTradeResult.RecoverEnterUnionRoom;
+            await RestartIfConnectionDropped(token).ConfigureAwait(false);
+
+            if (await CheckIfSoftBanned(SoftBanOffset, token).ConfigureAwait(false))
+                await UnSoftBan(token).ConfigureAwait(false);
+
+            var entered = await EnterUnionRoomWithCode(poke.Type, poke.Code, token).ConfigureAwait(false);
+            if (token.IsCancellationRequested)
+            {
+                SendCollectedPokemonAndCleanup();
+                return PokeTradeResult.RoutineCancel;
+            }
+            var dropped = SwitchConnection.ConnectionDrops != SeenConnectionDrops;
+            if (!entered)
+            {
+                if (dropped && attempt < 2)
+                {
+                    Log("The console dropped its connection while entering the Union Room. Trying again.");
+                    await RestartGameBDSP(token).ConfigureAwait(false);
+                    continue;
+                }
+                SendCollectedPokemonAndCleanup();
+                await RestartGameBDSP(token).ConfigureAwait(false);
+                return PokeTradeResult.RecoverEnterUnionRoom;
+            }
+            if (dropped && attempt < 2)
+                continue;
+            break;
         }
 
         // Cache trade partner info after first successful connection
@@ -1702,6 +1752,23 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
     {
         await ReOpenGame(Hub.Config, token).ConfigureAwait(false);
         await InitializeSessionOffsets(token).ConfigureAwait(false);
+        SeenConnectionDrops = SwitchConnection.ConnectionDrops; // a freshly opened game starts offline; drops up to here are covered
+    }
+
+    // When the console's Wi-Fi drops, the bot reconnects to the console, but the game has lost its online session while
+    // its memory can still say it is in the Union Room, so the bot would look for the partner while offline.
+    // A drop restarts the game (a freshly opened game starts offline, in the overworld), and the next trade goes
+    // online again through the Union Room menus. Only called before searching and while idle, never mid-trade.
+    private int SeenConnectionDrops;
+
+    private async Task<bool> RestartIfConnectionDropped(CancellationToken token)
+    {
+        if (token.IsCancellationRequested || SwitchConnection.ConnectionDrops == SeenConnectionDrops)
+            return false;
+        Log("The console dropped its connection since the last check. Restarting the game so it goes back online cleanly.");
+        // Restarts, caches the session offsets again and records the new count after the restart.
+        await RestartGameBDSP(token).ConfigureAwait(false);
+        return true;
     }
 
     private async Task RestartGameIfCantLeaveUnionRoom(CancellationToken token)

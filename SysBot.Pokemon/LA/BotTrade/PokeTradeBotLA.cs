@@ -85,6 +85,7 @@ public class PokeTradeBotLA(PokeTradeHub<PA8> Hub, PokeBotState Config) : PokeRo
                 Log("Reconnected after a crash: reopening the game so it goes online fresh.");
                 await RestartGameLA(token).ConfigureAwait(false);
             }
+            SeenConnectionDrops = SwitchConnection.ConnectionDrops; // the bot is just starting, earlier drops don't matter
             OnConnectionSuccess();
             Log($"Starting main {nameof(PokeTradeBotLA)} loop.");
             await InnerLoop(sav, token).ConfigureAwait(false);
@@ -142,6 +143,7 @@ public class PokeTradeBotLA(PokeTradeHub<PA8> Hub, PokeBotState Config) : PokeRo
                 var protocol = Config.Connection.Protocol;
                 if (!await TryReconnect(attempts, delay, protocol, token).ConfigureAwait(false))
                     return;
+                SeenConnectionDrops = -1; // this reconnect is not counted as a drop: make the next check restart the game
             }
         }
     }
@@ -172,6 +174,7 @@ public class PokeTradeBotLA(PokeTradeHub<PA8> Hub, PokeBotState Config) : PokeRo
             var (detail, priority) = GetTradeData(type);
             if (detail is null)
             {
+                await RestartIfConnectionDropped(token).ConfigureAwait(false); // refresh right away, not when the next customer comes
                 await WaitForQueueStep(waitCounter++, token).ConfigureAwait(false);
                 continue;
             }
@@ -368,39 +371,50 @@ public class PokeTradeBotLA(PokeTradeHub<PA8> Hub, PokeBotState Config) : PokeRo
         poke.TradeInitialize(this);
         Hub.Config.Stream.EndEnterCode(this);
 
-        if (await CheckIfSoftBanned(SoftBanOffset, token).ConfigureAwait(false))
-            await UnSoftBan(token).ConfigureAwait(false);
-
-        if (!await IsOnOverworld(OverworldOffset, token).ConfigureAwait(false))
+        // If the console dropped its connection, restart the game before going online, and check again once the
+        // code is entered: go around again (max 2) rather than search while offline.
+        for (int attempt = 0; ; attempt++)
         {
-            SendCollectedPokemonAndCleanup();
-            await ExitTrade(true, token).ConfigureAwait(false);
-            return PokeTradeResult.RecoverStart;
+            await RestartIfConnectionDropped(token).ConfigureAwait(false);
+
+            if (await CheckIfSoftBanned(SoftBanOffset, token).ConfigureAwait(false))
+                await UnSoftBan(token).ConfigureAwait(false);
+
+            if (!await IsOnOverworld(OverworldOffset, token).ConfigureAwait(false))
+            {
+                SendCollectedPokemonAndCleanup();
+                await ExitTrade(true, token).ConfigureAwait(false);
+                return PokeTradeResult.RecoverStart;
+            }
+
+            Log("Speaking to Simona to start a trade.");
+            TradeProgressChanged?.Invoke(22);
+
+            await Click(A, 1_000, token).ConfigureAwait(false);
+            await Click(A, 0_600, token).ConfigureAwait(false);
+            await Click(A, 1_500, token).ConfigureAwait(false);
+
+            Log("Selecting Link Trade.");
+            TradeProgressChanged?.Invoke(34);
+
+            await Click(DRIGHT, 0_500, token).ConfigureAwait(false);
+            await Click(A, 1_500, token).ConfigureAwait(false);
+            await Click(A, 2_000, token).ConfigureAwait(false);
+
+            if (poke.Type != PokeTradeType.Random)
+                Hub.Config.Stream.StartEnterCode(this);
+            await Task.Delay(Hub.Config.Timings.ExtraTimeOpenCodeEntry, token).ConfigureAwait(false);
+
+            var code = poke.Code;
+            Log($"Entering Link Trade code: {code:0000 0000}...");
+            TradeProgressChanged?.Invoke(45);
+
+            await EnterLinkCode(code, Hub.Config, token).ConfigureAwait(false);
+
+            if (attempt < 2 && await ConnectionDropped(token).ConfigureAwait(false))
+                continue;
+            break;
         }
-
-        Log("Speaking to Simona to start a trade.");
-        TradeProgressChanged?.Invoke(22);
-
-        await Click(A, 1_000, token).ConfigureAwait(false);
-        await Click(A, 0_600, token).ConfigureAwait(false);
-        await Click(A, 1_500, token).ConfigureAwait(false);
-
-        Log("Selecting Link Trade.");
-        TradeProgressChanged?.Invoke(34);
-
-        await Click(DRIGHT, 0_500, token).ConfigureAwait(false);
-        await Click(A, 1_500, token).ConfigureAwait(false);
-        await Click(A, 2_000, token).ConfigureAwait(false);
-
-        if (poke.Type != PokeTradeType.Random)
-            Hub.Config.Stream.StartEnterCode(this);
-        await Task.Delay(Hub.Config.Timings.ExtraTimeOpenCodeEntry, token).ConfigureAwait(false);
-
-        var code = poke.Code;
-        Log($"Entering Link Trade code: {code:0000 0000}...");
-        TradeProgressChanged?.Invoke(45);
-
-        await EnterLinkCode(code, Hub.Config, token).ConfigureAwait(false);
 
         WaitAtBarrierIfApplicable(token);
         await Click(PLUS, 1_000, token).ConfigureAwait(false);
@@ -703,38 +717,51 @@ public class PokeTradeBotLA(PokeTradeHub<PA8> Hub, PokeBotState Config) : PokeRo
         poke.TradeInitialize(this);
         Hub.Config.Stream.EndEnterCode(this);
 
-        if (await CheckIfSoftBanned(SoftBanOffset, token).ConfigureAwait(false))
-            await UnSoftBan(token).ConfigureAwait(false);
-
         var toSend = poke.TradeData;
-        if (toSend.Species != 0)
-            await SetBoxPokemonAbsolute(BoxStartOffset, toSend, token, sav).ConfigureAwait(false);
 
-        if (!await IsOnOverworld(OverworldOffset, token).ConfigureAwait(false))
+        // If the console dropped its connection, restart the game before going online, and check again once the
+        // code is entered: go around again (max 2) rather than search while offline.
+        for (int attempt = 0; ; attempt++)
         {
-            await ExitTrade(true, token).ConfigureAwait(false);
-            return PokeTradeResult.RecoverStart;
+            await RestartIfConnectionDropped(token).ConfigureAwait(false);
+
+            if (await CheckIfSoftBanned(SoftBanOffset, token).ConfigureAwait(false))
+                await UnSoftBan(token).ConfigureAwait(false);
+
+            // Inside the loop: a restarted game reloads its save, so the Pokémon must be injected again.
+            if (toSend.Species != 0)
+                await SetBoxPokemonAbsolute(BoxStartOffset, toSend, token, sav).ConfigureAwait(false);
+
+            if (!await IsOnOverworld(OverworldOffset, token).ConfigureAwait(false))
+            {
+                await ExitTrade(true, token).ConfigureAwait(false);
+                return PokeTradeResult.RecoverStart;
+            }
+
+            // Speak to the NPC to start a trade.
+            Log("Speaking to Simona to start a trade.");
+            await Click(A, 1_000, token).ConfigureAwait(false);
+            await Click(A, 0_600, token).ConfigureAwait(false);
+            await Click(A, 1_500, token).ConfigureAwait(false);
+
+            Log("Selecting Link Trade.");
+            await Click(DRIGHT, 0_500, token).ConfigureAwait(false);
+            await Click(A, 1_500, token).ConfigureAwait(false);
+            await Click(A, 2_000, token).ConfigureAwait(false);
+
+            // Loading code entry.
+            if (poke.Type != PokeTradeType.Random)
+                Hub.Config.Stream.StartEnterCode(this);
+            await Task.Delay(Hub.Config.Timings.ExtraTimeOpenCodeEntry, token).ConfigureAwait(false);
+
+            var code = poke.Code;
+            Log($"Entering Link Trade code: {code:0000 0000}...");
+            await EnterLinkCode(code, Hub.Config, token).ConfigureAwait(false);
+
+            if (attempt < 2 && await ConnectionDropped(token).ConfigureAwait(false))
+                continue;
+            break;
         }
-
-        // Speak to the NPC to start a trade.
-        Log("Speaking to Simona to start a trade.");
-        await Click(A, 1_000, token).ConfigureAwait(false);
-        await Click(A, 0_600, token).ConfigureAwait(false);
-        await Click(A, 1_500, token).ConfigureAwait(false);
-
-        Log("Selecting Link Trade.");
-        await Click(DRIGHT, 0_500, token).ConfigureAwait(false);
-        await Click(A, 1_500, token).ConfigureAwait(false);
-        await Click(A, 2_000, token).ConfigureAwait(false);
-
-        // Loading code entry.
-        if (poke.Type != PokeTradeType.Random)
-            Hub.Config.Stream.StartEnterCode(this);
-        await Task.Delay(Hub.Config.Timings.ExtraTimeOpenCodeEntry, token).ConfigureAwait(false);
-
-        var code = poke.Code;
-        Log($"Entering Link Trade code: {code:0000 0000}...");
-        await EnterLinkCode(code, Hub.Config, token).ConfigureAwait(false);
 
         // Wait for Barrier to trigger all bots simultaneously.
         WaitAtBarrierIfApplicable(token);
@@ -1043,6 +1070,28 @@ public class PokeTradeBotLA(PokeTradeHub<PA8> Hub, PokeBotState Config) : PokeRo
     {
         await ReOpenGame(Hub.Config, token).ConfigureAwait(false);
         await InitializeSessionOffsets(token).ConfigureAwait(false);
+        SeenConnectionDrops = SwitchConnection.ConnectionDrops; // the game was just reopened, earlier drops don't matter
+    }
+
+    // When the console's Wi-Fi drops, the bot reconnects to the console, but the game has lost its online session,
+    // so a Link Trade search would run while offline. A drop restarts the game: a freshly opened game goes online
+    // again when Link Trade is selected. Only called before searching and while idle, never during a trade.
+    private int SeenConnectionDrops;
+
+    // Only a read notices a dead connection (button presses don't), so read one byte before comparing the count.
+    private async Task<bool> ConnectionDropped(CancellationToken token)
+    {
+        await SwitchConnection.ReadBytesAbsoluteAsync(OverworldOffset, 1, token).ConfigureAwait(false);
+        return SwitchConnection.ConnectionDrops != SeenConnectionDrops;
+    }
+
+    private async Task RestartIfConnectionDropped(CancellationToken token)
+    {
+        if (!await ConnectionDropped(token).ConfigureAwait(false))
+            return;
+        Log("The console dropped its connection since the last check. Restarting the game so it goes back online cleanly.");
+        await RestartGameLA(token).ConfigureAwait(false); // re-caches the session offsets and records the new drop count
+        await SetCurrentBox(0, token).ConfigureAwait(false); // the reloaded save may be on another box
     }
 
     private async Task<PokeTradeResult> ProcessDumpTradeAsync(PokeTradeDetail<PA8> detail, CancellationToken token)

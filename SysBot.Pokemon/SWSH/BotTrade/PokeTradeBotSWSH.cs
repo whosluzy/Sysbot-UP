@@ -78,6 +78,7 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
                 Log("Reconnected after a crash: reopening the game so it goes online fresh.");
                 await RestartGameSWSH(token).ConfigureAwait(false);
             }
+            SeenConnectionDrops = SwitchConnection.ConnectionDrops; // the bot just started, earlier drops don't matter
             OnConnectionSuccess();
             Log($"Starting main {nameof(PokeTradeBotSWSH)} loop.");
             await InnerLoop(sav, token).ConfigureAwait(false);
@@ -136,6 +137,9 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
                 var protocol = Config.Connection.Protocol;
                 if (!await TryReconnect(attempts, delay, protocol, token).ConfigureAwait(false))
                     return;
+                // This reconnect is a drop too, but it is not counted: make the next check restart the game.
+                if (protocol is SwitchProtocol.WiFi)
+                    SeenConnectionDrops = -1;
             }
         }
     }
@@ -165,6 +169,7 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
             var (detail, priority) = GetTradeData(type);
             if (detail is null)
             {
+                await RestartIfConnectionDropped(token).ConfigureAwait(false); // refresh right away, not when the next customer comes
                 await WaitForQueueStep(waitCounter++, token).ConfigureAwait(false);
                 continue;
             }
@@ -270,73 +275,88 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
         poke.TradeInitialize(this);
         hub.Config.Stream.EndEnterCode(this);
 
-        await EnsureConnectedToYComm(OverworldOffset, hub.Config, token).ConfigureAwait(false);
-        if (await CheckIfSoftBanned(token).ConfigureAwait(false))
-            await UnSoftBan(token).ConfigureAwait(false);
-
-        if (!await IsOnOverworld(OverworldOffset, token).ConfigureAwait(false))
+        // A drop can also happen during these steps: check again after going online, after the code is entered and
+        // before searching. If one happened, go around again (the top of the loop restarts the game first).
+        for (int attempt = 0; ; attempt++)
         {
-            SendCollectedPokemonAndCleanup();
-            await ExitTrade(true, token).ConfigureAwait(false);
-            return PokeTradeResult.RecoverStart;
-        }
+            await RestartIfConnectionDropped(token).ConfigureAwait(false);
 
-        while (await CheckIfSearchingForLinkTradePartner(token).ConfigureAwait(false))
-        {
-            Log("Still searching, resetting bot position.");
-            await ResetTradePosition(token).ConfigureAwait(false);
-        }
+            await EnsureConnectedToYComm(OverworldOffset, hub.Config, token).ConfigureAwait(false);
+            if (attempt < 2 && SwitchConnection.ConnectionDrops != SeenConnectionDrops)
+                continue;
+            if (await CheckIfSoftBanned(token).ConfigureAwait(false))
+                await UnSoftBan(token).ConfigureAwait(false);
 
-        // Initial connection setup (only done once)
-        Log("Opening Y-Comm menu.");
-        TradeProgressChanged?.Invoke(24);
-
-        await Click(Y, 2_000, token).ConfigureAwait(false);
-
-        Log("Selecting Link Trade.");
-        TradeProgressChanged?.Invoke(36);
-
-        await Click(A, 1_500, token).ConfigureAwait(false);
-
-        Log("Selecting Link Trade code.");
-        TradeProgressChanged?.Invoke(48);
-
-        await Click(DDOWN, 500, token).ConfigureAwait(false);
-
-        for (int i = 0; i < 2; i++)
-            await Click(A, 1_500, token).ConfigureAwait(false);
-
-        if (GameLang != LanguageID.English && GameLang != LanguageID.Spanish)
-            await Click(A, 1_500, token).ConfigureAwait(false);
-
-        if (poke.Type != PokeTradeType.Random)
-            hub.Config.Stream.StartEnterCode(this);
-        await Task.Delay(hub.Config.Timings.ExtraTimeOpenCodeEntry, token).ConfigureAwait(false);
-
-        var code = poke.Code;
-        Log($"Entering Link Trade code: {code:0000 0000}...");
-        TradeProgressChanged?.Invoke(64);
-
-        await EnterLinkCode(code, hub.Config, token).ConfigureAwait(false);
-
-        WaitAtBarrierIfApplicable(token);
-        await Click(PLUS, 1_000, token).ConfigureAwait(false);
-
-        hub.Config.Stream.EndEnterCode(this);
-
-        // Wait for initial connection
-        var delay_count = 0;
-        while (!await IsOnOverworld(OverworldOffset, token).ConfigureAwait(false))
-        {
-            if (delay_count++ >= 5)
+            if (!await IsOnOverworld(OverworldOffset, token).ConfigureAwait(false))
             {
                 SendCollectedPokemonAndCleanup();
                 await ExitTrade(true, token).ConfigureAwait(false);
-                return PokeTradeResult.RecoverPostLinkCode;
+                return PokeTradeResult.RecoverStart;
             }
 
-            for (int i = 0; i < 5; i++)
-                await Click(A, 0_800, token).ConfigureAwait(false);
+            while (await CheckIfSearchingForLinkTradePartner(token).ConfigureAwait(false))
+            {
+                Log("Still searching, resetting bot position.");
+                await ResetTradePosition(token).ConfigureAwait(false);
+            }
+
+            // Initial connection setup (only done once)
+            Log("Opening Y-Comm menu.");
+            TradeProgressChanged?.Invoke(24);
+
+            await Click(Y, 2_000, token).ConfigureAwait(false);
+
+            Log("Selecting Link Trade.");
+            TradeProgressChanged?.Invoke(36);
+
+            await Click(A, 1_500, token).ConfigureAwait(false);
+
+            Log("Selecting Link Trade code.");
+            TradeProgressChanged?.Invoke(48);
+
+            await Click(DDOWN, 500, token).ConfigureAwait(false);
+
+            for (int i = 0; i < 2; i++)
+                await Click(A, 1_500, token).ConfigureAwait(false);
+
+            if (GameLang != LanguageID.English && GameLang != LanguageID.Spanish)
+                await Click(A, 1_500, token).ConfigureAwait(false);
+
+            if (poke.Type != PokeTradeType.Random)
+                hub.Config.Stream.StartEnterCode(this);
+            await Task.Delay(hub.Config.Timings.ExtraTimeOpenCodeEntry, token).ConfigureAwait(false);
+
+            var code = poke.Code;
+            Log($"Entering Link Trade code: {code:0000 0000}...");
+            TradeProgressChanged?.Invoke(64);
+
+            await EnterLinkCode(code, hub.Config, token).ConfigureAwait(false);
+            if (attempt < 2 && SwitchConnection.ConnectionDrops != SeenConnectionDrops)
+                continue;
+
+            WaitAtBarrierIfApplicable(token);
+            await Click(PLUS, 1_000, token).ConfigureAwait(false);
+
+            hub.Config.Stream.EndEnterCode(this);
+
+            // Wait for initial connection
+            var delay_count = 0;
+            while (!await IsOnOverworld(OverworldOffset, token).ConfigureAwait(false))
+            {
+                if (delay_count++ >= 5)
+                {
+                    SendCollectedPokemonAndCleanup();
+                    await ExitTrade(true, token).ConfigureAwait(false);
+                    return PokeTradeResult.RecoverPostLinkCode;
+                }
+
+                for (int i = 0; i < 5; i++)
+                    await Click(A, 0_800, token).ConfigureAwait(false);
+            }
+
+            if (attempt < 2 && SwitchConnection.ConnectionDrops != SeenConnectionDrops)
+                continue;
+            break;
         }
 
         // Wait for and find trade partner
@@ -685,6 +705,7 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
         while (!token.IsCancellationRequested && Config.NextRoutineType == PokeRoutineType.SurpriseTrade)
         {
             var pkm = hub.Ledy.Pool.GetRandomSurprise();
+            await RestartIfConnectionDropped(token).ConfigureAwait(false);
             await EnsureConnectedToYComm(OverworldOffset, hub.Config, token).ConfigureAwait(false);
             var _ = await PerformSurpriseTrade(sav, pkm, token).ConfigureAwait(false);
         }
@@ -695,76 +716,93 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
         // Update Barrier Settings
         UpdateBarrier(poke.IsSynchronized);
         poke.TradeInitialize(this);
-        await EnsureConnectedToYComm(OverworldOffset, hub.Config, token).ConfigureAwait(false);
-        hub.Config.Stream.EndEnterCode(this);
-
-        if (await CheckIfSoftBanned(token).ConfigureAwait(false))
-            await UnSoftBan(token).ConfigureAwait(false);
-
         var toSend = poke.TradeData;
-        if (toSend.Species != 0)
-            await SetBoxPokemon(toSend, 0, 0, token, sav).ConfigureAwait(false);
 
-        if (!await IsOnOverworld(OverworldOffset, token).ConfigureAwait(false))
+        // A drop can also happen during these steps: check again after going online, after the code is entered and
+        // before searching. If one happened, go around again (the top of the loop restarts the game first).
+        for (int attempt = 0; ; attempt++)
         {
-            await ExitTrade(true, token).ConfigureAwait(false);
-            return PokeTradeResult.RecoverStart;
-        }
+            await RestartIfConnectionDropped(token).ConfigureAwait(false);
 
-        while (await CheckIfSearchingForLinkTradePartner(token).ConfigureAwait(false))
-        {
-            Log("Still searching, resetting bot position.");
-            await ResetTradePosition(token).ConfigureAwait(false);
-        }
+            await EnsureConnectedToYComm(OverworldOffset, hub.Config, token).ConfigureAwait(false);
+            hub.Config.Stream.EndEnterCode(this);
+            if (attempt < 2 && SwitchConnection.ConnectionDrops != SeenConnectionDrops)
+                continue;
 
-        Log("Opening Y-Comm menu.");
+            if (await CheckIfSoftBanned(token).ConfigureAwait(false))
+                await UnSoftBan(token).ConfigureAwait(false);
 
-        await Click(Y, 2_000, token).ConfigureAwait(false);
+            // Inside the loop on purpose: a restarted game loses what was written to the box.
+            if (toSend.Species != 0)
+                await SetBoxPokemon(toSend, 0, 0, token, sav).ConfigureAwait(false);
 
-        Log("Selecting Link Trade.");
-
-        await Click(A, 1_500, token).ConfigureAwait(false);
-
-        Log("Selecting Link Trade code.");
-
-        await Click(DDOWN, 500, token).ConfigureAwait(false);
-
-        for (int i = 0; i < 2; i++)
-            await Click(A, 1_500, token).ConfigureAwait(false);
-
-        // All other languages require an extra A press at this menu.
-        if (GameLang != LanguageID.English && GameLang != LanguageID.Spanish)
-            await Click(A, 1_500, token).ConfigureAwait(false);
-
-        // Loading Screen
-        if (poke.Type != PokeTradeType.Random)
-            hub.Config.Stream.StartEnterCode(this);
-        await Task.Delay(hub.Config.Timings.ExtraTimeOpenCodeEntry, token).ConfigureAwait(false);
-
-        var code = poke.Code;
-        Log($"Entering Link Trade code: {code:0000 0000}...");
-
-        await EnterLinkCode(code, hub.Config, token).ConfigureAwait(false);
-
-        // Wait for Barrier to trigger all bots simultaneously.
-        WaitAtBarrierIfApplicable(token);
-        await Click(PLUS, 1_000, token).ConfigureAwait(false);
-
-        hub.Config.Stream.EndEnterCode(this);
-
-        // Confirming and return to overworld.
-        var delay_count = 0;
-        while (!await IsOnOverworld(OverworldOffset, token).ConfigureAwait(false))
-        {
-            if (delay_count++ >= 5)
+            if (!await IsOnOverworld(OverworldOffset, token).ConfigureAwait(false))
             {
-                // Too many attempts, recover out of the trade.
                 await ExitTrade(true, token).ConfigureAwait(false);
-                return PokeTradeResult.RecoverPostLinkCode;
+                return PokeTradeResult.RecoverStart;
             }
 
-            for (int i = 0; i < 5; i++)
-                await Click(A, 0_800, token).ConfigureAwait(false);
+            while (await CheckIfSearchingForLinkTradePartner(token).ConfigureAwait(false))
+            {
+                Log("Still searching, resetting bot position.");
+                await ResetTradePosition(token).ConfigureAwait(false);
+            }
+
+            Log("Opening Y-Comm menu.");
+
+            await Click(Y, 2_000, token).ConfigureAwait(false);
+
+            Log("Selecting Link Trade.");
+
+            await Click(A, 1_500, token).ConfigureAwait(false);
+
+            Log("Selecting Link Trade code.");
+
+            await Click(DDOWN, 500, token).ConfigureAwait(false);
+
+            for (int i = 0; i < 2; i++)
+                await Click(A, 1_500, token).ConfigureAwait(false);
+
+            // All other languages require an extra A press at this menu.
+            if (GameLang != LanguageID.English && GameLang != LanguageID.Spanish)
+                await Click(A, 1_500, token).ConfigureAwait(false);
+
+            // Loading Screen
+            if (poke.Type != PokeTradeType.Random)
+                hub.Config.Stream.StartEnterCode(this);
+            await Task.Delay(hub.Config.Timings.ExtraTimeOpenCodeEntry, token).ConfigureAwait(false);
+
+            var code = poke.Code;
+            Log($"Entering Link Trade code: {code:0000 0000}...");
+
+            await EnterLinkCode(code, hub.Config, token).ConfigureAwait(false);
+            if (attempt < 2 && SwitchConnection.ConnectionDrops != SeenConnectionDrops)
+                continue;
+
+            // Wait for Barrier to trigger all bots simultaneously.
+            WaitAtBarrierIfApplicable(token);
+            await Click(PLUS, 1_000, token).ConfigureAwait(false);
+
+            hub.Config.Stream.EndEnterCode(this);
+
+            // Confirming and return to overworld.
+            var delay_count = 0;
+            while (!await IsOnOverworld(OverworldOffset, token).ConfigureAwait(false))
+            {
+                if (delay_count++ >= 5)
+                {
+                    // Too many attempts, recover out of the trade.
+                    await ExitTrade(true, token).ConfigureAwait(false);
+                    return PokeTradeResult.RecoverPostLinkCode;
+                }
+
+                for (int i = 0; i < 5; i++)
+                    await Click(A, 0_800, token).ConfigureAwait(false);
+            }
+
+            if (attempt < 2 && SwitchConnection.ConnectionDrops != SeenConnectionDrops)
+                continue;
+            break;
         }
 
         poke.TradeSearching(this);
@@ -1149,6 +1187,23 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
     {
         await ReOpenGame(hub.Config, token).ConfigureAwait(false);
         await InitializeSessionOffsets(token).ConfigureAwait(false);
+        SeenConnectionDrops = SwitchConnection.ConnectionDrops; // the game was just reopened, earlier drops don't matter
+    }
+
+    // When the console's Wi-Fi drops, the bot reconnects to the console, but the game has lost its online session while
+    // its memory can still say "online", so the Y-Comm check passes and the bot would search in Link Trade while offline.
+    // A drop restarts the game (a freshly opened game starts offline), and the Y-Comm step then connects it online.
+    // Only called before searching and while idle, never once a partner is found.
+    private int SeenConnectionDrops;
+
+    private async Task RestartIfConnectionDropped(CancellationToken token)
+    {
+        if (SwitchConnection.ConnectionDrops == SeenConnectionDrops)
+            return;
+        Log("The console dropped its connection since the last check. Restarting the game so it goes back online cleanly.");
+        await RestartGameSWSH(token).ConfigureAwait(false); // also re-caches the session offsets
+        await SetCurrentBox(0, token).ConfigureAwait(false); // the reopened game is back on its saved box
+        SeenConnectionDrops = SwitchConnection.ConnectionDrops; // drops while the game reopened are covered by this restart
     }
 
     private async Task<PokeTradeResult> ProcessDumpTradeAsync(PokeTradeDetail<PK8> detail, CancellationToken token)
