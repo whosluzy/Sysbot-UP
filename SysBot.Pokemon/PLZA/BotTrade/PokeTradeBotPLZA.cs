@@ -37,6 +37,7 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
     private ulong TradePartnerStatusOffset;
     private bool _wasConnectedToPartner = false;
     private int _consecutiveConnectionFailures = 0; // Track consecutive online connection failures for soft ban detection
+    private bool _connectionWaitPending; // 3+ failures in a row: wait before the next customer is taken (DoTrades), never inside a trade
 
     public event EventHandler<Exception>? ConnectionError;
 
@@ -116,6 +117,7 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
             _cachedBoxOffset = null;
             _wasConnectedToPartner = false;
             _consecutiveConnectionFailures = 0;
+            _connectionWaitPending = false;
 
             Hub.Queues.Info.CleanStuckTrades();
             await InitializeHardware(Hub.Config.Trade, token).ConfigureAwait(false);
@@ -528,13 +530,11 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
                     _consecutiveConnectionFailures++;
                     Log($"Failed to connect online. Consecutive failures: {_consecutiveConnectionFailures}");
 
+                    // A customer is in this trade: never wait here. The caller requeues them right away, and the
+                    // soft ban wait is done in DoTrades before the next customer is taken. The count keeps growing
+                    // until a connect succeeds, so the wait gets longer while the failures continue.
                     if (_consecutiveConnectionFailures >= 3)
-                    {
-                        Log("Soft ban detected (3 consecutive connection failures). Waiting 30 minutes...");
-                        await Task.Delay(30 * 60 * 1000, token).ConfigureAwait(false);
-                        Log("30 minute wait complete. Resuming operations.");
-                        _consecutiveConnectionFailures = 0;
-                    }
+                        _connectionWaitPending = true;
 
                     return false;
                 }
@@ -550,6 +550,7 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
             await Task.Delay(8_000 + Hub.Config.Timings.ExtraTimeConnectOnline, token).ConfigureAwait(false);
             Log("Connected online.");
             _consecutiveConnectionFailures = 0;
+            _connectionWaitPending = false;
 
             await Click(A, 1_000, token).ConfigureAwait(false);
             await Click(A, 1_000, token).ConfigureAwait(false);
@@ -577,6 +578,14 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
         int waitCounter = 0;
         while (!token.IsCancellationRequested && Config.NextRoutineType == type)
         {
+            // Going online failed 3+ times in a row: wait here, with nobody in a trade, before taking the next customer.
+            if (_connectionWaitPending)
+            {
+                _connectionWaitPending = false; // one wait per failure; the next failure asks for the next one
+                await WaitAfterConnectionFailures(type, token).ConfigureAwait(false);
+                continue; // re-check the token and the routine before taking a customer
+            }
+
             var (detail, priority) = GetTradeData(type);
             if (detail is null)
             {
@@ -599,6 +608,30 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
 
             await PerformTrade(sav, detail, type, priority, token).ConfigureAwait(false);
         }
+    }
+
+    // Soft ban protection (this used to be a 30 minute sleep inside the failing customer's trade). Customers stay in the
+    // queue during the wait and the next one tries to go online again. Short at first so a brief outage costs minutes;
+    // the full 15 minutes only once the failures keep coming. Bounded, and ends early when the bot is stopped or its
+    // routine is changed.
+    private async Task WaitAfterConnectionFailures(PokeRoutineType type, CancellationToken token)
+    {
+        int minutes = _consecutiveConnectionFailures switch
+        {
+            <= 3 => 2,
+            4 => 5,
+            5 => 10,
+            _ => 15, // must stay under the store's HungTradeMinutes (20): a requeued website customer waits through this
+        };
+        Log($"Failed to connect online {_consecutiveConnectionFailures} times in a row (possible soft ban). Waiting {minutes} minutes before the next trade...");
+        SetTradeState(TradeState.Idle);
+        for (int seconds = 0; seconds < minutes * 60; seconds++)
+        {
+            if (token.IsCancellationRequested || Config.NextRoutineType != type)
+                return;
+            await Task.Delay(1_000, token).ConfigureAwait(false);
+        }
+        Log("Wait complete. Resuming operations.");
     }
 
     #endregion

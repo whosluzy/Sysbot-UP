@@ -52,6 +52,30 @@ public abstract class PokeRoutineExecutor8SWSH(PokeBotState Config) : PokeRoutin
         }
     }
 
+    // Same as EnsureConnectedToYComm, but checks that the game really went online: waits up to 20 s for the flag,
+    // tries to connect once more, and tells the caller when it is still offline (internet down, Nintendo maintenance).
+    // When the game is already online or the first try works, the button presses are the same as before.
+    public async Task<bool> EnsureConnectedToYCommVerified(ulong overworldOffset, PokeTradeHubConfig config, CancellationToken token)
+    {
+        if (await IsGameConnectedToYComm(token).ConfigureAwait(false))
+            return true;
+
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            Log(attempt == 0 ? "Reconnecting to Y-Comm..." : "Still not connected to Y-Comm, trying once more...");
+            await ReconnectToYComm(overworldOffset, config, token).ConfigureAwait(false);
+
+            // A slow connect can set the flag a little after the presses are done.
+            for (int i = 0; i < 20; i++)
+            {
+                if (await IsGameConnectedToYComm(token).ConfigureAwait(false))
+                    return true;
+                await Task.Delay(1_000, token).ConfigureAwait(false);
+            }
+        }
+        return false;
+    }
+
     public async Task<byte> GetCurrentBox(CancellationToken token)
     {
         var data = await Connection.ReadBytesAsync(CurrentBoxOffset, 1, token).ConfigureAwait(false);

@@ -916,6 +916,26 @@ public sealed class StoreBridge<T> where T : PKM, new()
             }
             a.MissingSince = null;
 
+            // A trade bot started this order, hit an error and put it back in the queue for another try, and now no
+            // trade bot is running to take it (its Switch stayed unreachable). The website still shows "trading", so
+            // without this the customer waits out HungTradeMinutes. Only an order taken out of a routine queue is
+            // marked missed: that proves no trade bot holds it, so a trade that is really running is never touched.
+            if (a.Notifier.Started && !a.Detail.IsProcessing
+                && DateTime.UtcNow - a.Notifier.LastActivity > StartedQuietGrace
+                && !ActiveTradeRoutines().Any(IsTradeRoutine))
+            {
+                lock (_orderLock)
+                {
+                    if (!a.Notifier.IsClosed && TryTakeOutOfQueue(a))
+                    {
+                        LogUtil.LogError($"Store order {orderId}: it was put back in the queue after an error and no trade bot is running to retry it; marking it missed so the customer can retry.", "WebTrade");
+                        a.Notifier.MarkMissing("The trade bot lost its connection on our side.");
+                        a.MissedAt = DateTime.UtcNow;
+                    }
+                }
+                continue;
+            }
+
             if (a.Notifier.Started || pos.Position <= 0)
                 continue;
             // Send when the place changes, and every few minutes anyway so the website knows the bot still holds it.

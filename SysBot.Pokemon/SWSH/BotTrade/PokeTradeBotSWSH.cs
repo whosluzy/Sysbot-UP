@@ -281,9 +281,19 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
         {
             await RestartIfConnectionDropped(token).ConfigureAwait(false);
 
-            await EnsureConnectedToYComm(OverworldOffset, hub.Config, token).ConfigureAwait(false);
+            var online = await EnsureConnectedToYCommVerified(OverworldOffset, hub.Config, token).ConfigureAwait(false);
             if (attempt < 2 && SwitchConnection.ConnectionDrops != SeenConnectionDrops)
                 continue;
+            // Offline only counts when the game is on the overworld: a game that crashed or froze also reads as offline,
+            // and that case must reach the stuck-game check below, which restarts it.
+            if (!online && await IsOnOverworld(OverworldOffset, token).ConfigureAwait(false))
+            {
+                // Still offline: don't search in Link Trade (it would only time out on the customer). Wait first, so the
+                // customer stays marked as being handled (and cannot queue a second time) until they are requeued.
+                await WaitWhileOffline(poke, token).ConfigureAwait(false);
+                SendCollectedPokemonAndCleanup();
+                return PokeTradeResult.RecoverStart;
+            }
             if (await CheckIfSoftBanned(token).ConfigureAwait(false))
                 await UnSoftBan(token).ConfigureAwait(false);
 
@@ -706,7 +716,13 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
         {
             var pkm = hub.Ledy.Pool.GetRandomSurprise();
             await RestartIfConnectionDropped(token).ConfigureAwait(false);
-            await EnsureConnectedToYComm(OverworldOffset, hub.Config, token).ConfigureAwait(false);
+            if (!await EnsureConnectedToYCommVerified(OverworldOffset, hub.Config, token).ConfigureAwait(false)
+                && await IsOnOverworld(OverworldOffset, token).ConfigureAwait(false)) // off the overworld: go on, the trade restarts a stuck game
+            {
+                // Still offline: skip this pass. The check itself takes over a minute when offline, so this cannot spin.
+                Log("Could not connect to Y-Comm. Skipping this Surprise Trade.");
+                continue;
+            }
             var _ = await PerformSurpriseTrade(sav, pkm, token).ConfigureAwait(false);
         }
     }
@@ -724,10 +740,18 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
         {
             await RestartIfConnectionDropped(token).ConfigureAwait(false);
 
-            await EnsureConnectedToYComm(OverworldOffset, hub.Config, token).ConfigureAwait(false);
+            var online = await EnsureConnectedToYCommVerified(OverworldOffset, hub.Config, token).ConfigureAwait(false);
             hub.Config.Stream.EndEnterCode(this);
             if (attempt < 2 && SwitchConnection.ConnectionDrops != SeenConnectionDrops)
                 continue;
+            // Offline only counts when the game is on the overworld: a game that crashed or froze also reads as offline,
+            // and that case must reach the stuck-game check below, which restarts it.
+            if (!online && await IsOnOverworld(OverworldOffset, token).ConfigureAwait(false))
+            {
+                // Still offline: don't search in Link Trade (it would only time out on the customer).
+                await WaitWhileOffline(poke, token).ConfigureAwait(false);
+                return PokeTradeResult.RecoverStart;
+            }
 
             if (await CheckIfSoftBanned(token).ConfigureAwait(false))
                 await UnSoftBan(token).ConfigureAwait(false);
@@ -1204,6 +1228,16 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
         await RestartGameSWSH(token).ConfigureAwait(false); // also re-caches the session offsets
         await SetCurrentBox(0, token).ConfigureAwait(false); // the reopened game is back on its saved box
         SeenConnectionDrops = SwitchConnection.ConnectionDrops; // drops while the game reopened are covered by this restart
+    }
+
+    // The game would not go online (internet down, Nintendo maintenance). Called before Link Trade is opened, so no
+    // partner can be connected. Waits a minute so an outage does not run through the whole queue quickly.
+    private async Task WaitWhileOffline(PokeTradeDetail<PK8> poke, CancellationToken token)
+    {
+        Log("Could not connect to Y-Comm after two tries. Not opening Link Trade; waiting 60 seconds before the next trade.");
+        poke.SendNotification(this, "The bot can't get online right now. This is a problem on our side, not yours.");
+        TradeProgressChanged?.Invoke(0);
+        await Task.Delay(60_000, token).ConfigureAwait(false);
     }
 
     private async Task<PokeTradeResult> ProcessDumpTradeAsync(PokeTradeDetail<PK8> detail, CancellationToken token)
