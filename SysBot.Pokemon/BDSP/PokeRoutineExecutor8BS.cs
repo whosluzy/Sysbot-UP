@@ -73,8 +73,15 @@ public abstract class PokeRoutineExecutor8BS : PokeRoutineExecutor<PB8>
 
     public async Task<ulong> GetTradePartnerNID(CancellationToken token) => BitConverter.ToUInt64(await SwitchConnection.PointerPeek(sizeof(ulong), Offsets.LinkTradePartnerNIDPointer, token).ConfigureAwait(false), 0);
 
+    // True when the last IdentifyTrainer found this bot's own game in a supported version but could not read valid
+    // trainer data from it (game not loaded, e.g. on its title screen). Set by this attempt only: the trainer data
+    // kept from an earlier identify says nothing about it.
+    protected bool TrainerDataUnreadable { get; private set; }
+
     public async Task<SAV8BS> IdentifyTrainer(CancellationToken token)
     {
+        TrainerDataUnreadable = false;
+
         // Check if botbase is on the correct version or later.
         await VerifyBotbaseVersion(token).ConfigureAwait(false);
 
@@ -92,6 +99,7 @@ public abstract class PokeRoutineExecutor8BS : PokeRoutineExecutor<PB8>
         if (!game_version.SequenceEqual(BSGameVersion))
             throw new Exception($"Game version is not supported. Expected version {BSGameVersion}, and current game version is {game_version}.");
 
+        TrainerDataUnreadable = true;
         var sav = await GetFakeTrainerSAV(token).ConfigureAwait(false);
         InitSaveData(sav);
 
@@ -100,6 +108,7 @@ public abstract class PokeRoutineExecutor8BS : PokeRoutineExecutor<PB8>
             await CheckForRAMShiftingApps(token).ConfigureAwait(false);
             throw new Exception("Refer to the SysBot.NET wiki (https://github.com/kwsch/SysBot.NET/wiki/Troubleshooting) for more information.");
         }
+        TrainerDataUnreadable = false;
 
         if (await GetTextSpeed(token).ConfigureAwait(false) < TextSpeedOption.Fast)
             throw new Exception("Text speed should be set to FAST. Fix this for correct operation.");
@@ -168,8 +177,22 @@ public abstract class PokeRoutineExecutor8BS : PokeRoutineExecutor<PB8>
     public async Task ReOpenGame(PokeTradeHubConfig config, CancellationToken token)
     {
         Log("Error detected, restarting the game!");
-        await CloseGame(config, token).ConfigureAwait(false);
-        await StartGame(config, token).ConfigureAwait(false);
+        // A launch that did not reach the overworld is closed and started again (3 tries in all), each from a known
+        // state with the same scripted presses. After the last one the error goes up so the bot stops trading.
+        const int maxTries = 3;
+        for (int attempt = 1; ; attempt++)
+        {
+            await CloseGame(config, token).ConfigureAwait(false);
+            try
+            {
+                await StartGame(config, token).ConfigureAwait(false);
+                return;
+            }
+            catch (GameStartFailedException e) when (attempt < maxTries && !token.IsCancellationRequested)
+            {
+                Log($"{e.Message} Closing and starting the game again (try {attempt + 1} of {maxTries}).");
+            }
+        }
     }
 
     public Task SetBoxPokemonAbsolute(ulong offset, PB8 pkm, CancellationToken token, ITrainerInfo? sav = null)
@@ -229,8 +252,12 @@ public abstract class PokeRoutineExecutor8BS : PokeRoutineExecutor<PB8>
             if (token.IsCancellationRequested) return;
         }
 
+        // With AvoidSystemUpdate on, this used to give up silently after 1 minute and report "Back in the overworld!"
+        // with the game not open. Now it waits a little longer (about 3 minutes for the whole start, no extra presses)
+        // and then reports the failed start, so ReOpenGame can close and start the game again.
         var totalWaitTime = 0;
         var maxWaitTime = 60_000; // 1 minute
+        var giveUpTime = 120_000 + timing.ExtraTimeLoadGame;
         while (!await IsSceneID(SceneID_Field, token).ConfigureAwait(false))
         {
             if (token.IsCancellationRequested) return;
@@ -251,13 +278,15 @@ public abstract class PokeRoutineExecutor8BS : PokeRoutineExecutor<PB8>
                         if (retries >= maxRetries)
                         {
                             Log("Max retries reached while trying to start the game.");
-                            throw new Exception("Unable to start the game after multiple attempts.");
+                            throw new GameStartFailedException("Unable to start the game after multiple attempts.");
                         }
                         await Click(A, 6_000, token).ConfigureAwait(false);
                         retries++;
                     }
+                    break;
                 }
-                break;
+                if (totalWaitTime >= giveUpTime)
+                    throw new GameStartFailedException("The game did not reach the overworld after being started.");
             }
         }
 
@@ -289,6 +318,6 @@ public abstract class PokeRoutineExecutor8BS : PokeRoutineExecutor<PB8>
     private async Task<bool> IsSceneID(uint expected, CancellationToken token)
     {
         var byt = await SwitchConnection.PointerPeek(1, Offsets.SceneIDPointer, token).ConfigureAwait(false);
-        return byt[0] == expected;
+        return byt.Length > 0 && byt[0] == expected; // no answer (connection dropped) counts as "not there yet"
     }
 }

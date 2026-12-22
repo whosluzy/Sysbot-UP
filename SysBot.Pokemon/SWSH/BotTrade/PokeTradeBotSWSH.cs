@@ -68,7 +68,8 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
             await InitializeHardware(hub.Config.Trade, token).ConfigureAwait(false);
 
             Log("Identifying trainer data of the host console.");
-            var sav = await IdentifyTrainer(token).ConfigureAwait(false);
+            var sav = await IdentifyTrainerOrStartGame(token).ConfigureAwait(false);
+            IdentifiedBefore = true;
             RecentTrainerCache.SetRecentTrainer(sav);
             await InitializeSessionOffsets(token).ConfigureAwait(false);
             // Dec 19 2026: back after a crash (Wi-Fi drop): reopen the game so it goes online fresh before trading.
@@ -92,6 +93,54 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
         Log($"Ending {nameof(PokeTradeBotSWSH)} loop.");
         await HardStop().ConfigureAwait(false);
     }
+
+    // True once this bot has identified its game in this session (the bot object is kept across restarts).
+    private bool IdentifiedBefore;
+
+    // Back after a crash with the game closed (or sitting on its title screen), IdentifyTrainer fails before the reopen
+    // step below it is reached, and the recovery service would retry forever without pressing a button. Only for a
+    // recovery start of a bot that identified this game before: start (or reopen) the game once, then identify.
+    // A different title running, or a bot that never identified (wrong mode), is left alone and fails as before.
+    private async Task<SAV8SWSH> IdentifyTrainerOrStartGame(CancellationToken token)
+    {
+        if (!(RestartGameOnStart && IdentifiedBefore))
+            return await IdentifyTrainer(token).ConfigureAwait(false);
+
+        var title = await SwitchConnection.GetTitleID(token).ConfigureAwait(false);
+        if (IsNoApplicationTitle(title))
+        {
+            Log("No game is running after a crash: starting the game before identifying.");
+            RestartGameOnStart = false; // the game is started fresh here, no second reopen in this start
+            await StartGame(hub.Config, token).ConfigureAwait(false);
+            return await IdentifyTrainer(token).ConfigureAwait(false);
+        }
+
+        try
+        {
+            return await IdentifyTrainer(token).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not (OperationCanceledException or SocketException or GameStartFailedException))
+        {
+            // Reopen only when this game is running at a supported version and its trainer data is invalid
+            // (game on its title screen). Anything else fails as before.
+            title = await SwitchConnection.GetTitleID(token).ConfigureAwait(false);
+            if (title is not (SwordID or ShieldID))
+                throw;
+            var version = await SwitchConnection.GetGameInfo("version", token).ConfigureAwait(false);
+            if (!version.SequenceEqual(SWSHGameVersion))
+                throw;
+            if (IsValidTrainerData())
+                throw; // the trainer data was read fine: another cause (text speed, botbase version), not the title screen
+
+            Log($"Could not identify the trainer after a crash ({e.Message}): reopening the game and trying once more.");
+            RestartGameOnStart = false; // reopened here, no second reopen in this start
+            await ReOpenGame(hub.Config, token).ConfigureAwait(false);
+            return await IdentifyTrainer(token).ConfigureAwait(false);
+        }
+    }
+
+    // What the console answers for the running title when no application is open: nothing, or only zeros.
+    private static bool IsNoApplicationTitle(string title) => title.Trim('\0', ' ', '\r', '\n').All(c => c == '0');
 
     public override Task HardStop()
     {
@@ -277,6 +326,7 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
 
         // A drop can also happen during these steps: check again after going online, after the code is entered and
         // before searching. If one happened, go around again (the top of the loop restarts the game first).
+        bool waitedOutOutage = false; // the long offline wait is used at most once per trade
         for (int attempt = 0; ; attempt++)
         {
             await RestartIfConnectionDropped(token).ConfigureAwait(false);
@@ -290,7 +340,14 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
             {
                 // Still offline: don't search in Link Trade (it would only time out on the customer). Wait first, so the
                 // customer stays marked as being handled (and cannot queue a second time) until they are requeued.
-                await WaitWhileOffline(poke, token).ConfigureAwait(false);
+                // A customer already on their retry waits the outage out once instead; back online, go around again
+                // (without using up one of the drop go-arounds).
+                if (await WaitWhileOffline(poke, !waitedOutOutage, token).ConfigureAwait(false))
+                {
+                    waitedOutOutage = true;
+                    attempt--;
+                    continue;
+                }
                 SendCollectedPokemonAndCleanup();
                 return PokeTradeResult.RecoverStart;
             }
@@ -621,10 +678,22 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
         PokeTradeResult result;
         try
         {
+            var dropsBefore = SwitchConnection.ConnectionDrops;
             if (detail.Type == PokeTradeType.Batch)
                 result = await PerformBatchTrade(sav, detail, token).ConfigureAwait(false);
             else
                 result = await PerformLinkCodeTrade(sav, detail, token).ConfigureAwait(false);
+
+            // The console dropped its connection during this trade and the trade then ended as the partner's fault
+            // (the game lost the link, nothing was offered in time). Not the customer's doing: use the connection
+            // error result so they get the usual one-time requeue. Batch trades are left as they are.
+            if (detail.Type != PokeTradeType.Batch
+                && result is PokeTradeResult.TrainerTooSlow or PokeTradeResult.TrainerLeft or PokeTradeResult.TrainerOfferCanceledQuick
+                && SwitchConnection.ConnectionDrops != dropsBefore)
+            {
+                Log($"The console dropped its connection during this trade ({result}). Treating it as a connection error.");
+                result = PokeTradeResult.ExceptionConnection;
+            }
 
             if (result != PokeTradeResult.Success)
             {
@@ -644,6 +713,19 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
                 HandleAbortedTrade(detail, type, priority, result);
             throw;
         }
+        catch (GameStartFailedException e)
+        {
+            // The game would not start even after the retries. Abort like any internal error (customer requeued once,
+            // not blamed) and rethrow so the bot crashes and the recovery service restarts it, instead of taking the
+            // next customer with the game closed.
+            Log(e.Message);
+            result = PokeTradeResult.ExceptionInternal;
+            if (detail.Type == PokeTradeType.Batch)
+                await HandleAbortedBatchTrade(detail, type, priority, result, token, exitTrade: false).ConfigureAwait(false); // game not running: no button presses
+            else
+                HandleAbortedTrade(detail, type, priority, result);
+            throw;
+        }
         catch (Exception e)
         {
             Log(e.Message);
@@ -655,7 +737,7 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
         }
     }
 
-    private async Task HandleAbortedBatchTrade(PokeTradeDetail<PK8> detail, PokeRoutineType type, uint priority, PokeTradeResult result, CancellationToken token)
+    private async Task HandleAbortedBatchTrade(PokeTradeDetail<PK8> detail, PokeRoutineType type, uint priority, PokeTradeResult result, CancellationToken token, bool exitTrade = true)
     {
         detail.IsProcessing = false;
 
@@ -682,7 +764,8 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
                     detail.TradeFinished(this, detail.TradeData); // everything was handed over before the failure
                 else
                     detail.TradeCanceled(this, result);
-                await ExitTrade(false, token).ConfigureAwait(false);
+                if (exitTrade)
+                    await ExitTrade(false, token).ConfigureAwait(false);
             }
         }
         else
@@ -736,6 +819,7 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
 
         // A drop can also happen during these steps: check again after going online, after the code is entered and
         // before searching. If one happened, go around again (the top of the loop restarts the game first).
+        bool waitedOutOutage = false; // the long offline wait is used at most once per trade
         for (int attempt = 0; ; attempt++)
         {
             await RestartIfConnectionDropped(token).ConfigureAwait(false);
@@ -749,7 +833,14 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
             if (!online && await IsOnOverworld(OverworldOffset, token).ConfigureAwait(false))
             {
                 // Still offline: don't search in Link Trade (it would only time out on the customer).
-                await WaitWhileOffline(poke, token).ConfigureAwait(false);
+                // A customer already on their retry waits the outage out once instead; back online, go around again
+                // (without using up one of the drop go-arounds).
+                if (await WaitWhileOffline(poke, !waitedOutOutage, token).ConfigureAwait(false))
+                {
+                    waitedOutOutage = true;
+                    attempt--;
+                    continue;
+                }
                 return PokeTradeResult.RecoverStart;
             }
 
@@ -1232,13 +1323,56 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
 
     // The game would not go online (internet down, Nintendo maintenance). Called before Link Trade is opened, so no
     // partner can be connected. Waits a minute so an outage does not run through the whole queue quickly.
-    private async Task WaitWhileOffline(PokeTradeDetail<PK8> poke, CancellationToken token)
+    //
+    // A first-time customer is requeued by the caller after that minute. A customer already on their retry would be
+    // canceled instead, so a long outage would empty the queue one customer at a time: with allowLongWait, that
+    // customer stays here and the connection is checked again every minute, for about 10 minutes at most.
+    // True: back online (or the game needs the caller's other checks), go on with the trade. False: still offline.
+    private async Task<bool> WaitWhileOffline(PokeTradeDetail<PK8> poke, bool allowLongWait, CancellationToken token)
     {
         Log("Could not connect to Y-Comm after two tries. Not opening Link Trade; waiting 60 seconds before the next trade.");
         poke.SendNotification(this, "The bot can't get online right now. This is a problem on our side, not yours.");
         TradeProgressChanged?.Invoke(0);
         await Task.Delay(60_000, token).ConfigureAwait(false);
+
+        // IsCanceled: the store took the order back (it also sets IsRetry then), so nobody is waiting for it.
+        if (!allowLongWait || !poke.IsRetry || poke.IsCanceled)
+            return false;
+
+        Log("This customer was already requeued once. Keeping them and checking the connection every minute.");
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (!token.IsCancellationRequested && !poke.IsCanceled && Config.NextRoutineType != PokeRoutineType.Idle)
+        {
+            // A drop during the outage: the game restarts here, as it would at the top of the caller's loop.
+            await RestartIfConnectionDropped(token).ConfigureAwait(false);
+
+            // Off the overworld (crashed or frozen game): not an outage any more, the caller's stuck-game check handles it.
+            if (!await IsOnOverworld(OverworldOffset, token).ConfigureAwait(false))
+                return true;
+
+            // After a drop during the check the flag can still say "online": not trusted, the next round restarts the game.
+            if (await EnsureConnectedToYCommVerified(OverworldOffset, hub.Config, token).ConfigureAwait(false)
+                && SwitchConnection.ConnectionDrops == SeenConnectionDrops)
+            {
+                Log("Connected to Y-Comm again. Continuing with the trade.");
+                poke.SendNotification(this, "The bot is back online. Starting your trade now.");
+                return true;
+            }
+
+            if (waited.Elapsed >= OfflineLongWait)
+                break;
+
+            // Each round takes about two minutes (the check above takes one when offline), so this also tells the
+            // store the trade is still alive well within its hung-trade limit.
+            poke.SendNotification(this, "The bot is still offline. You keep your place; your trade starts as soon as it is back online.");
+            await Task.Delay(60_000, token).ConfigureAwait(false);
+        }
+
+        Log("Still not connected to Y-Comm after the long wait.");
+        return false;
     }
+
+    private static readonly TimeSpan OfflineLongWait = TimeSpan.FromMinutes(10);
 
     private async Task<PokeTradeResult> ProcessDumpTradeAsync(PokeTradeDetail<PK8> detail, CancellationToken token)
     {
@@ -1548,7 +1682,22 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
             {
                 softBanAttempts++;
                 if (softBanAttempts > 10)
-                    await RestartGameSWSH(token).ConfigureAwait(false);
+                {
+                    try
+                    {
+                        await RestartGameSWSH(token).ConfigureAwait(false);
+                    }
+                    catch (GameStartFailedException e) when (!restartIfStuck)
+                    {
+                        // This can run after a trade is over (maybe delivered): its result must not change and the
+                        // customer must not be requeued. Leave the restart to the next check (idle or next trade),
+                        // which crashes the bot into the recovery service if the game still does not start.
+                        // (restartIfStuck is only set before the search: there the error goes straight to the caller.)
+                        Log(e.Message);
+                        SeenConnectionDrops = -1;
+                        break;
+                    }
+                }
             }
 
             attempts++;

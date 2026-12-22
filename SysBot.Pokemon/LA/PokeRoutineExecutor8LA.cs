@@ -150,8 +150,22 @@ public abstract class PokeRoutineExecutor8LA : PokeRoutineExecutor<PA8>
     public async Task ReOpenGame(PokeTradeHubConfig config, CancellationToken token)
     {
         Log("Error detected, restarting the game!!");
-        await CloseGame(config, token).ConfigureAwait(false);
-        await StartGame(config, token).ConfigureAwait(false);
+
+        // A launch that did not reach the overworld is closed and started again (3 tries in all) from a known state;
+        // the last failure is passed on so the bot crashes and the recovery service takes over.
+        for (int attempt = 1; ; attempt++)
+        {
+            await CloseGame(config, token).ConfigureAwait(false);
+            try
+            {
+                await StartGame(config, token).ConfigureAwait(false);
+                return;
+            }
+            catch (GameStartFailedException) when (attempt < 3)
+            {
+                Log($"The game did not start (try {attempt} of 3). Closing it and starting it again.");
+            }
+        }
     }
 
     public Task SetBoxPokemonAbsolute(ulong offset, PA8 pkm, CancellationToken token, ITrainerInfo? sav = null)
@@ -214,11 +228,23 @@ public abstract class PokeRoutineExecutor8LA : PokeRoutineExecutor<PA8>
         for (int i = 0; i < 8; i++)
             await Click(A, 1_000, token).ConfigureAwait(false);
 
+        // The wait is limited (about 3 minutes, real time) in both AvoidSystemUpdate modes: a game that never opens
+        // (HOME menu, error box, lost presses) used to keep the bot here forever, still counted as running.
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        var limit = 180_000 + timing.ExtraTimeLoadOverworld;
+        const string startFailed = "The game did not reach the overworld in time after being started.";
+
         var timer = 60_000;
         while (!await IsOnOverworldTitle(token).ConfigureAwait(false))
         {
             await Task.Delay(1_000, token).ConfigureAwait(false);
             timer -= 1_000;
+
+            if (waited.ElapsedMilliseconds > limit)
+            {
+                Log(startFailed);
+                throw new GameStartFailedException(startFailed);
+            }
 
             // We haven't made it back to overworld after a minute, so press A every 6 seconds hoping to restart the game.
             // Don't risk it if hub is set to avoid updates.
@@ -226,7 +252,14 @@ public abstract class PokeRoutineExecutor8LA : PokeRoutineExecutor<PA8>
             {
                 Log("Still not in the game, initiating rescue protocol!");
                 while (!await IsOnOverworldTitle(token).ConfigureAwait(false))
+                {
+                    if (waited.ElapsedMilliseconds > limit)
+                    {
+                        Log(startFailed);
+                        throw new GameStartFailedException(startFailed);
+                    }
                     await Click(A, 6_000, token).ConfigureAwait(false);
+                }
                 break;
             }
         }

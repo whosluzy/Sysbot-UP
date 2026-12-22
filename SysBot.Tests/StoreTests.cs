@@ -744,6 +744,8 @@ public class StoreSwitchRebootTests
         public void Reboot() { Calls.Add("Reboot"); RebootedAt = DateTime.UtcNow; _running = true; }
         public void TradeAgain() => Calls.Add("TradeAgain");
         public void HoldRecovery(bool hold) => Calls.Add(hold ? "Hold" : "Release");
+        public bool IsPaused => true;
+        public void RestartIfCrashed() { }
     }
 
     [Fact]

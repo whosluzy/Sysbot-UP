@@ -123,7 +123,8 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
             await InitializeHardware(Hub.Config.Trade, token).ConfigureAwait(false);
 
             Log("Connecting to console...");
-            var sav = await IdentifyTrainer(token).ConfigureAwait(false);
+            var sav = await IdentifyTrainerOrStartGame(token).ConfigureAwait(false);
+            IdentifiedBefore = true;
             OT = sav.OT;
             DisplaySID = sav.DisplaySID;
             DisplayTID = sav.DisplayTID;
@@ -173,6 +174,61 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
 
         Log($"Ending {nameof(PokeTradeBotPLZA)} loop.");
         await HardStop().ConfigureAwait(false);
+    }
+
+    // True once this bot has identified its game in this session (the bot object is kept across restarts).
+    private bool IdentifiedBefore;
+
+    // Back after a crash with the game closed (or sitting on its title screen), IdentifyTrainer fails before the reopen
+    // step below it is reached, and the recovery service would retry forever without pressing a button. Only for a
+    // recovery start of a bot that identified this game before: start (or reopen) the game once, then identify.
+    // A different title running, or a bot that never identified (wrong mode), is left alone and fails as before.
+    private async Task<SAV9ZA> IdentifyTrainerOrStartGame(CancellationToken token)
+    {
+        if (!(RestartGameOnStart && IdentifiedBefore))
+            return await IdentifyTrainer(token).ConfigureAwait(false);
+
+        var title = await SwitchConnection.GetTitleID(token).ConfigureAwait(false);
+        if (IsNoApplicationTitle(title))
+        {
+            Log("No game is running after a crash: starting the game before identifying.");
+            await StartGame(Hub.Config, token).ConfigureAwait(false);
+            RestartGameOnStart = false; // the game was started fresh here, no second reopen in this start
+            SeenConnectionDrops = SwitchConnection.ConnectionDrops; // freshly opened, earlier drops don't matter
+            return await IdentifyTrainer(token).ConfigureAwait(false);
+        }
+
+        try
+        {
+            return await IdentifyTrainer(token).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not (OperationCanceledException or SocketException or GameStartFailedException))
+        {
+            // Reopen only when this game is running at a supported version and the trainer data just read is invalid
+            // (game on its title screen). Anything else fails as before: a failure before the trainer data was read
+            // (botbase version, a bad read) leaves the valid data of the earlier identify in place.
+            if (IsValidTrainerData())
+                throw;
+            title = await SwitchConnection.GetTitleID(token).ConfigureAwait(false);
+            if (title is not PLZAID)
+                throw;
+            var version = await SwitchConnection.GetGameInfo("version", token).ConfigureAwait(false);
+            if (!version.SequenceEqual(PLZAGameVersion))
+                throw;
+
+            Log($"Could not identify the trainer after a crash ({e.Message}): reopening the game and trying once more.");
+            await RestartGamePLZA(token).ConfigureAwait(false);
+            RestartGameOnStart = false; // reopened here, no second reopen in this start
+            return await IdentifyTrainer(token).ConfigureAwait(false);
+        }
+    }
+
+    // What the console answers for the running title when no application is open: a full title of only zeros.
+    // An empty or cut-off answer is what a dying connection gives, so it never counts as "no game" (no presses then).
+    private static bool IsNoApplicationTitle(string title)
+    {
+        title = title.Trim('\0', ' ', '\r', '\n');
+        return title.Length == 16 && title.All(c => c == '0');
     }
 
     public override async Task RebootAndStop(CancellationToken t)
@@ -707,7 +763,18 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
             if (++bPresses > 300)
             {
                 Log("Could not return to overworld by pressing B. Recovering...");
-                await RecoverToOverworld(token).ConfigureAwait(false);
+                try
+                {
+                    await RecoverToOverworld(token).ConfigureAwait(false);
+                }
+                catch (GameStartFailedException e)
+                {
+                    // The trade is already over (maybe delivered): its result must not change and the customer must
+                    // not be requeued. Leave the restart to the next check (idle or next trade), which crashes the
+                    // bot into the recovery service if the game still does not start.
+                    Log(e.Message);
+                    SeenConnectionDrops = -1;
+                }
                 break;
             }
             await Click(B, 0_200, token).ConfigureAwait(false);
@@ -1175,8 +1242,20 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
         PokeTradeResult result;
         try
         {
+            DropsWhenSearchStarted = SwitchConnection.ConnectionDrops; // taken again right before the search starts
             // All trades go through PerformLinkCodeTrade which will handle both regular and batch trades
             result = await PerformLinkCodeTrade(sav, detail, token).ConfigureAwait(false);
+
+            // The console dropped its connection during this trade and the trade then ended as the partner's fault
+            // (the game lost the link, nothing was offered in time). Not the customer's doing: use the connection
+            // error result so they get the usual one-time requeue. Batch trades are left as they are.
+            if (detail.Type != PokeTradeType.Batch
+                && result is PokeTradeResult.TrainerTooSlow or PokeTradeResult.TrainerLeft or PokeTradeResult.TrainerOfferCanceledQuick
+                && SwitchConnection.ConnectionDrops != DropsWhenSearchStarted)
+            {
+                Log($"The console dropped its connection during this trade ({result}). Treating it as a connection error.");
+                result = PokeTradeResult.ExceptionConnection;
+            }
 
             if (result != PokeTradeResult.Success)
             {
@@ -1190,6 +1269,20 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
         {
             Log(socket.Message);
             result = PokeTradeResult.ExceptionConnection;
+            if (detail.Type == PokeTradeType.Batch)
+                await HandleAbortedBatchTrade(detail, type, priority, result, token).ConfigureAwait(false);
+            else
+                HandleAbortedTrade(detail, type, priority, result);
+            throw;
+        }
+        catch (GameStartFailedException e)
+        {
+            // The game would not start even after the retries. Abort like any internal error (customer requeued once,
+            // not blamed) and rethrow so the bot crashes and the recovery service restarts it, instead of taking the
+            // next customer with the game closed.
+            Log(e.Message);
+            result = PokeTradeResult.ExceptionInternal;
+            StartFromOverworld = true;
             if (detail.Type == PokeTradeType.Batch)
                 await HandleAbortedBatchTrade(detail, type, priority, result, token).ConfigureAwait(false);
             else
@@ -1275,6 +1368,7 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
         }
 
         StartFromOverworld = false;
+        DropsWhenSearchStarted = SwitchConnection.ConnectionDrops; // drops before this point were answered by a restart above
 
         // Route to appropriate trade handling based on trade type
         if (poke.Type == PokeTradeType.Batch)
@@ -1288,6 +1382,7 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
     // A drop restarts the game (a freshly opened game starts offline), and the X-Menu step then connects it online.
     // Only called before the search starts and while idle, never once a partner is connected.
     private int SeenConnectionDrops;
+    private int DropsWhenSearchStarted; // drop count when this trade's search began, to tell a drop during the trade
     private const int MaxDropGoArounds = 2;
     private const int IdleDropProbeSeconds = 30;
 

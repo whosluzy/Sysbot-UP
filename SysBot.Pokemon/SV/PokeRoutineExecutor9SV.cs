@@ -270,7 +270,57 @@ public abstract class PokeRoutineExecutor9SV : PokeRoutineExecutor<PK9>
     {
         Log("Error detected, restarting the game!!");
         await CloseGame(config, token).ConfigureAwait(false);
-        await StartGame(config, token).ConfigureAwait(false);
+
+        // A launch can miss (button presses lost in a Wi-Fi drop, a dialog in the way): try up to 2 more times before
+        // giving up, so one missed launch doesn't crash the bot or cost a customer a turn.
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await StartGame(config, token).ConfigureAwait(false);
+                return;
+            }
+            catch (GameStartFailedException e) when (attempt < 3)
+            {
+                Log($"{e.Message} Closing and starting the game again (try {attempt + 1} of 3).");
+            }
+
+            // With no game open, CloseGame's last A press would launch the game without the "Start Software" step,
+            // so only close when something is running.
+            if (!await IsNoApplicationRunning(token).ConfigureAwait(false))
+                await CloseGame(config, token).ConfigureAwait(false);
+        }
+    }
+
+    // True when the console reports that no game or application is running (HOME menu). An unreadable answer counts as "something is running".
+    protected async Task<bool> IsNoApplicationRunning(CancellationToken token)
+    {
+        string title = await SwitchConnection.GetTitleID(token).ConfigureAwait(false);
+        return title.Length == 0 || title.All(c => c == '0');
+    }
+
+    // True when Scarlet/Violet is running in the supported version but its trainer data can't be read: the game is on
+    // its title screen or stuck while loading. False for any other title or version, so a wrong mode is never touched.
+    protected async Task<bool> IsGameRunningWithoutTrainerData(CancellationToken token)
+    {
+        string title = await SwitchConnection.GetTitleID(token).ConfigureAwait(false);
+        if (title is not (ScarletID or VioletID))
+            return false;
+
+        var game_version = await SwitchConnection.GetGameInfo("version", token).ConfigureAwait(false);
+        if (!game_version.SequenceEqual(SVGameVersion))
+            return false;
+
+        try
+        {
+            // Same test as IsValidTrainerData, without changing the bot's stored trainer data.
+            var sav = await GetFakeTrainerSAV(token).ConfigureAwait(false);
+            return !((LanguageID)sav.Language is > 0 and <= LanguageID.SpanishL && sav.OT.Length > 0 && sav.Version > 0);
+        }
+        catch (Exception e) when (e is not (OperationCanceledException or System.Net.Sockets.SocketException))
+        {
+            return true; // the trainer data isn't there to read
+        }
     }
 
     public Task SetBoxPokemonAbsolute(ulong offset, PK9 pkm, CancellationToken token, ITrainerInfo? sav = null)
@@ -292,6 +342,11 @@ public abstract class PokeRoutineExecutor9SV : PokeRoutineExecutor<PK9>
     {
         return SwitchConnection.PointerPoke([box], Offsets.CurrentBoxPointer, token);
     }
+
+    // How long StartGame waits for the overworld after its button presses before it reports a failed start.
+    private const int StartGameWaitLimit = 180_000;
+
+    private const string StartGameFailedMessage = "The game did not reach the overworld within 3 minutes of being started.";
 
     public async Task StartGame(PokeTradeHubConfig config, CancellationToken token)
     {
@@ -332,11 +387,17 @@ public abstract class PokeRoutineExecutor9SV : PokeRoutineExecutor<PK9>
             await Click(A, 1_000, token).ConfigureAwait(false);
         }
 
+        // The wait used to have no limit: with AvoidSystemUpdate on it pressed nothing and never ended, so a launch that
+        // missed left the bot stuck at the HOME menu while still counting as running. Give up after about 3 minutes
+        // (either mode) so the caller can close and start the game again.
+        var waited = System.Diagnostics.Stopwatch.StartNew();
         int timer = 60_000;
         while (!await IsOnOverworldTitle(token).ConfigureAwait(false))
         {
             await Task.Delay(1_000, token).ConfigureAwait(false);
             timer -= 1_000;
+            if (waited.ElapsedMilliseconds >= StartGameWaitLimit)
+                throw new GameStartFailedException(StartGameFailedMessage);
             // We haven't made it back to overworld after a minute, so press A every 6 seconds hoping to restart the game.
             // Don't risk it if hub is set to avoid updates.
             if (timer <= 0 && !timing.AvoidSystemUpdate)
@@ -344,6 +405,8 @@ public abstract class PokeRoutineExecutor9SV : PokeRoutineExecutor<PK9>
                 Log("Still not in the game, initiating rescue protocol!");
                 while (!await IsOnOverworldTitle(token).ConfigureAwait(false))
                 {
+                    if (waited.ElapsedMilliseconds >= StartGameWaitLimit)
+                        throw new GameStartFailedException(StartGameFailedMessage);
                     await Click(A, 6_000, token).ConfigureAwait(false);
                 }
 

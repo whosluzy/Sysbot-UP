@@ -119,6 +119,16 @@ public class BotSource<T>(RoutineExecutor<T> Bot) : IDisposable
 
     public void Resume()
     {
+        // Resume used to call Start, which stopped a paused bot and then returned without starting it (the stop was
+        // still in progress): the bot ended up stopped on purpose and crash recovery left it alone. A paused bot that
+        // is still running is only told to take work again: no stop, no game restart.
+        if (IsPaused && IsRunning && !IsStopping && !_isRebooting && Bot.SoftResume())
+        {
+            IsPaused = false;
+            StopRequested = false;
+            return;
+        }
+
         Start();
     }
 

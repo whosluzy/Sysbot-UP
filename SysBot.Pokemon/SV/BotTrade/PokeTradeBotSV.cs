@@ -82,6 +82,10 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
     // Set by RebootAndStop, which reopens the game right before it starts the main loop.
     private bool GameJustReopened;
 
+    // True once this bot has identified its game in this session. Only then may a recovery start open the game by
+    // itself: a bot that never identified (wrong mode, another game open) must not press anything.
+    private bool IdentifiedBefore;
+
     public override async Task MainLoop(CancellationToken token)
     {
         try
@@ -90,7 +94,35 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
             await InitializeHardware(Hub.Config.Trade, token).ConfigureAwait(false);
 
             Log("Identifying trainer data of the host console.");
-            var sav = await IdentifyTrainer(token).ConfigureAwait(false);
+
+            // A bot that crashed with the game closed (or stuck on its title screen) used to fail here on every recovery
+            // start, forever, without pressing a button. On a recovery start of a bot that identified before, open the
+            // game once first. Any other title, or a bot that never identified, is left alone and fails as before.
+            bool mayOpenGame = RestartGameOnStart && IdentifiedBefore;
+            bool openedHere = false; // the game is then not reopened a second time below
+            if (mayOpenGame && await IsNoApplicationRunning(token).ConfigureAwait(false))
+            {
+                Log("No game is running on the console. Starting the game before identifying.");
+                await StartGame(Hub.Config, token).ConfigureAwait(false);
+                openedHere = true;
+                mayOpenGame = false;
+            }
+
+            SAV9SV sav;
+            try
+            {
+                sav = await IdentifyTrainer(token).ConfigureAwait(false);
+            }
+            catch (Exception e) when (mayOpenGame && e is not (OperationCanceledException or SocketException))
+            {
+                if (!await IsGameRunningWithoutTrainerData(token).ConfigureAwait(false))
+                    throw;
+                Log($"{e.Message} The game is running but not loaded. Reopening it once before identifying again.");
+                await ReOpenGame(Hub.Config, token).ConfigureAwait(false);
+                openedHere = true;
+                sav = await IdentifyTrainer(token).ConfigureAwait(false);
+            }
+            IdentifiedBefore = true;
             OT = sav.OT;
             DisplaySID = sav.DisplaySID;
             DisplayTID = sav.DisplayTID;
@@ -100,7 +132,7 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
             // the game is really online. A freshly opened game always starts offline, which makes the online check true
             // again: the Poké Portal step then connects with X+L. RebootAndStop has just reopened the game, so skip it there.
             RestartGameOnStart = false; // SV reopens the game on every start (below), crash or not
-            if (GameJustReopened)
+            if (GameJustReopened || openedHere)
             {
                 GameJustReopened = false;
             }
@@ -496,6 +528,10 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
                         Log($"Increasing retry delay to {recheckDelayMs}ms for next attempt");
                     }
                 }
+            }
+            catch (GameStartFailedException)
+            {
+                throw; // the game could not be reopened: not a connection attempt to count and wait on
             }
             catch (Exception ex)
             {
@@ -1106,6 +1142,7 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
                     TradeProgressChanged?.Invoke(0);
 
                     poke.TradeCanceled(this, PokeTradeResult.NoTrainerFound);
+                    TradeOutcomeSent = true;
                     SendCollectedPokemonAndCleanup();
 
                     if (!await RecoverToPortal(token).ConfigureAwait(false))
@@ -1347,6 +1384,7 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
                 {
                     poke.TradeFinished(this, received);
                 }
+                TradeOutcomeSent = true;
 
                 // Mark the batch as fully completed and clean up
                 Hub.Queues.CompleteTrade(this, startingDetail);
@@ -1371,14 +1409,33 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
     // True once the game was restarted during the current trade, so an error after it doesn't restart it again.
     private bool GameRestartedThisTrade;
 
+    // True once the customer of the current trade was told its final outcome (finished, or no trainer found). A failed
+    // game start after that point must not requeue the order: it was already delivered or already canceled.
+    private bool TradeOutcomeSent;
+
+    // ConnectionDrops when the current trade started searching for its partner; -1 before that point.
+    private int DropsAtPartnerSearch = -1;
+
     private async Task PerformTrade(SAV9SV sav, PokeTradeDetail<PK9> detail, PokeRoutineType type, uint priority, CancellationToken token)
     {
         PokeTradeResult result;
         GameRestartedThisTrade = false;
+        TradeOutcomeSent = false;
+        DropsAtPartnerSearch = -1;
         try
         {
             // All trades go through PerformLinkCodeTrade which will handle both regular and batch trades
             result = await PerformLinkCodeTrade(sav, detail, token).ConfigureAwait(false);
+
+            // The connection dropped while this trade was with its partner: the game lost the trade, the customer did
+            // nothing wrong. Report a connection error (requeued once) instead of blaming the trainer. Single trades only.
+            if (detail.Type != PokeTradeType.Batch
+                && result is PokeTradeResult.TrainerTooSlow or PokeTradeResult.TrainerLeft or PokeTradeResult.TrainerOfferCanceledQuick
+                && DropsAtPartnerSearch >= 0 && SwitchConnection.ConnectionDrops != DropsAtPartnerSearch)
+            {
+                Log($"The connection dropped during this trade. Treating {result} as a connection error, not the trainer's fault.");
+                result = PokeTradeResult.ExceptionConnection;
+            }
 
             if (result != PokeTradeResult.Success)
             {
@@ -1396,6 +1453,22 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
                 await HandleAbortedBatchTrade(detail, type, priority, result, token).ConfigureAwait(false);
             else
                 HandleAbortedTrade(detail, type, priority, result);
+            throw;
+        }
+        catch (GameStartFailedException e)
+        {
+            // The game could not be reopened after several tries. Give the customer back their turn (unless the outcome
+            // was already sent) and let the bot crash, so the recovery service restarts it instead of the bot trading
+            // against a closed game.
+            Log(e.Message);
+            result = PokeTradeResult.ExceptionInternal;
+            if (!TradeOutcomeSent)
+            {
+                if (detail.Type == PokeTradeType.Batch)
+                    await HandleAbortedBatchTrade(detail, type, priority, result, token).ConfigureAwait(false);
+                else
+                    HandleAbortedTrade(detail, type, priority, result);
+            }
             throw;
         }
         catch (Exception e)
@@ -1452,6 +1525,7 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
         }
 
         StartFromOverworld = false;
+        DropsAtPartnerSearch = SwitchConnection.ConnectionDrops; // earlier drops are not this trade's: the checks above answer them with a restart
 
         // Route to appropriate trade handling based on trade type
         if (poke.Type == PokeTradeType.Batch)
@@ -1586,6 +1660,7 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
             TradeProgressChanged?.Invoke(0);
 
             poke.TradeCanceled(this, PokeTradeResult.NoTrainerFound);
+            TradeOutcomeSent = true;
 
             if (!await RecoverToPortal(token).ConfigureAwait(false))
             {
@@ -1778,6 +1853,7 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
 
 
         poke.TradeFinished(this, received);
+        TradeOutcomeSent = true;
 
         // Only log if we completed the trade.
         UpdateCountsAndExport(poke, received, toSend);
@@ -1819,6 +1895,7 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
                     detail.TradeFinished(this, detail.TradeData); // everything was handed over before the failure
                 else
                     detail.TradeCanceled(this, result);
+                TradeOutcomeSent = true; // a failed game start in the exit below must not abort this order a second time
                 await ExitTradeToPortal(false, token).ConfigureAwait(false);
             }
         }
@@ -1887,6 +1964,7 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
         TradeSettings.CountStatsSettings.AddCompletedDumps();
         detail.Notifier.SendNotification(this, detail, $"Dumped {ctr} Pokémon.");
         detail.Notifier.TradeFinished(this, detail, detail.TradeData); // blank PK9
+        TradeOutcomeSent = true;
         return PokeTradeResult.Success;
     }
 

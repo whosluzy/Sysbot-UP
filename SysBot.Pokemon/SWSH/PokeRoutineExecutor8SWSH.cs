@@ -246,8 +246,22 @@ public abstract class PokeRoutineExecutor8SWSH(PokeBotState Config) : PokeRoutin
     {
         // Reopen the game if we get soft-banned
         Log("Potential soft ban detected, reopening game just in case!");
-        await CloseGame(config, token).ConfigureAwait(false);
-        await StartGame(config, token).ConfigureAwait(false);
+
+        // A launch can be missed (presses lost in a Wi-Fi drop, an error box): close and start again, up to 3 tries in all.
+        // After the last one the exception goes to the caller, so the bot stops and the recovery service restarts it.
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                await CloseGame(config, token).ConfigureAwait(false);
+                await StartGame(config, token).ConfigureAwait(false);
+                break;
+            }
+            catch (GameStartFailedException) when (attempt < 2)
+            {
+                Log("The game did not start. Closing and starting it again...");
+            }
+        }
 
         // In case we are soft-banned, reset the timestamp
         await UnSoftBan(token).ConfigureAwait(false);
@@ -337,6 +351,12 @@ public abstract class PokeRoutineExecutor8SWSH(PokeBotState Config) : PokeRoutin
             await Click(A, 1_000, token).ConfigureAwait(false);
 
         var timer = 60_000;
+
+        // Never wait forever: if the game is not in the overworld after about 3 minutes (launch missed, error box, HOME menu),
+        // tell the caller. No extra presses are sent here: a blind A or D-pad press could open something else.
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        var limit = 180_000 + timing.ExtraTimeLoadGame + timing.ExtraTimeLoadOverworld;
+        const string failed = "The game did not reach the overworld in time after being started.";
         while (!await IsOnOverworldTitle(token).ConfigureAwait(false) && !await IsInBattle(token).ConfigureAwait(false))
         {
             await Task.Delay(0_200, token).ConfigureAwait(false);
@@ -348,9 +368,16 @@ public abstract class PokeRoutineExecutor8SWSH(PokeBotState Config) : PokeRoutin
             {
                 Log("Still not in the game, initiating rescue protocol!");
                 while (!await IsOnOverworldTitle(token).ConfigureAwait(false) && !await IsInBattle(token).ConfigureAwait(false))
+                {
+                    if (waited.ElapsedMilliseconds > limit)
+                        throw new GameStartFailedException(failed);
                     await Click(A, 6_000, token).ConfigureAwait(false);
+                }
                 break;
             }
+
+            if (waited.ElapsedMilliseconds > limit)
+                throw new GameStartFailedException(failed);
         }
 
         Log("Back in the overworld!");

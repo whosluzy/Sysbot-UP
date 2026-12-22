@@ -45,6 +45,13 @@ public abstract class PokeRoutineExecutorBase(IConsoleBotManaged<IConsoleConnect
 
     public override void SoftStop() => Config.Pause();
 
+    // The Idle routine ends by itself within a second once the next routine is no longer Idle.
+    public override bool SoftResume()
+    {
+        Config.Resume();
+        return true;
+    }
+
     protected void InitSaveData(SaveFile sav)
     {
         GameLang = (LanguageID)sav.Language;

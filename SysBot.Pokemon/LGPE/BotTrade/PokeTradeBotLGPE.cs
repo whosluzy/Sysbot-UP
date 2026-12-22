@@ -64,8 +64,34 @@ public class PokeTradeBotLGPE(PokeTradeHub<PB7> Hub, PokeBotState Config) : Poke
         {
             await InitializeHardware(Hub.Config.Trade, token).ConfigureAwait(false);
 
+            // Back after a crash with the game closed (it crashed, or the launch failed): IdentifyTrainer would fail on
+            // every recovery try and nothing would ever open the game. Only for a bot that identified this game before in
+            // this session, and only when no software is running (title all zeros): any other answer is never touched.
+            bool recoveryStart = RestartGameOnStart && IdentifiedBefore;
+            bool gameReopened = false;
+            if (recoveryStart && IsNoTitle(await SwitchConnection.GetTitleID(token).ConfigureAwait(false)))
+            {
+                Log("Reconnected after a crash and no game is running: starting the game.");
+                await StartGame(Hub.Config, token).ConfigureAwait(false);
+                RestartGameOnStart = false; // freshly started, do not reopen it again below
+                gameReopened = true;
+            }
+
             Log("Identifying trainer data of the host console.");
-            var sav = await IdentifyTrainer(token).ConfigureAwait(false);
+            SAV7b sav;
+            try
+            {
+                sav = await IdentifyTrainer(token).ConfigureAwait(false);
+            }
+            catch (Exception e) when (recoveryStart && !gameReopened && e.Message.StartsWith(InvalidTrainerDataMessage, StringComparison.Ordinal))
+            {
+                // The title check passed, so the right game is running but has no trainer loaded: it sits on its title screen.
+                Log("Reconnected after a crash and the game is not loaded: reopening the game.");
+                RestartGameOnStart = false; // reopened here, do not reopen it again below
+                await ReOpenGame(Hub.Config, token).ConfigureAwait(false);
+                sav = await IdentifyTrainer(token).ConfigureAwait(false);
+            }
+            IdentifiedBefore = true;
             RecentTrainerCache.SetRecentTrainer(sav);
 
             // Dec 19 2026: back after a crash (Wi-Fi drop): reopen the game so it goes online fresh before trading.
@@ -110,12 +136,25 @@ public class PokeTradeBotLGPE(PokeTradeHub<PB7> Hub, PokeBotState Config) : Poke
         }
     }
 
+    // True once IdentifyTrainer has succeeded on this bot (the bot object survives restarts), so the mode is known to be right.
+    private bool IdentifiedBefore;
+
+    // Start of the message IdentifyTrainer throws when the game is running without a loaded trainer.
+    private const string InvalidTrainerDataMessage = "Trainer data is not valid.";
+
+    // GetTitleID answers with all zeros when no software is running. An empty answer (failed read) proves nothing.
+    private static bool IsNoTitle(string title)
+    {
+        title = title.Trim(' ', '\0', '\r', '\n');
+        return title.Length != 0 && title.Trim('0').Length == 0;
+    }
+
     public async Task ReOpenGame(PokeTradeHubConfig config, CancellationToken token)
     {
         Log("Error detected, restarting the game!");
 
-        await CloseGame(config, token).ConfigureAwait(false);
-        await StartGame(config, token).ConfigureAwait(false);
+        // Close + start; a start that does not reach the overworld is retried 2 more times in there, then it throws.
+        await RestartGameLGPE(config, token).ConfigureAwait(false);
         SeenConnectionDrops = SwitchConnection.ConnectionDrops; // the game was just reopened, earlier drops don't matter
     }
 
@@ -153,7 +192,17 @@ public class PokeTradeBotLGPE(PokeTradeHub<PB7> Hub, PokeBotState Config) : Poke
             catch (SocketException e)
             {
                 Log(e.Message);
-                break;
+                if (token.IsCancellationRequested)
+                    break;
+                // This used to end the loop as a normal stop. Reconnect like the other games do.
+                var attempts = Hub.Config.Timings.ReconnectAttempts;
+                var delay = Hub.Config.Timings.ExtraReconnectDelay;
+                var protocol = Config.Connection.Protocol;
+                if (!await TryReconnect(attempts, delay, protocol, token).ConfigureAwait(false))
+                    throw; // end as a crash so the recovery service restarts the bot, not as a clean stop that stays down
+                // This reconnect is a drop too, but it is not counted: make the next check restart the game.
+                if (protocol is SwitchProtocol.WiFi)
+                    SeenConnectionDrops = -1;
             }
         }
     }
@@ -233,10 +282,23 @@ public class PokeTradeBotLGPE(PokeTradeHub<PB7> Hub, PokeBotState Config) : Poke
         try
         {
             detail.IsProcessing = true;
+            TradeConcluded = false;
+            ClonesSent = false;
+            DropsAtSearchStart = SwitchConnection.ConnectionDrops;
 
             result = await PerformLinkCodeTrade(sav, detail, token).ConfigureAwait(false);
             if (result == PokeTradeResult.Success)
                 return;
+
+            // The connection dropped after the search started, so the game lost the trade session: not the customer's fault.
+            // Give the usual one-time requeue instead of a cancel. Single trades only (a clone may already be partly traded).
+            if (result is (PokeTradeResult.TrainerTooSlow or PokeTradeResult.TrainerLeft)
+                && detail.Type is not (PokeTradeType.Batch or PokeTradeType.Clone or PokeTradeType.Dump)
+                && SwitchConnection.ConnectionDrops != DropsAtSearchStart)
+            {
+                Log($"The connection dropped during this trade ({result}). Treating it as a connection error.");
+                result = PokeTradeResult.ExceptionConnection;
+            }
         }
         catch (SocketException socket)
         {
@@ -245,6 +307,27 @@ public class PokeTradeBotLGPE(PokeTradeHub<PB7> Hub, PokeBotState Config) : Poke
             HandleAbortedTrade(detail, type, priority, result);
             throw; // let this interrupt the trade loop. re-entering the trade loop will recheck the connection.
         }
+        catch (GameStartFailedException e)
+        {
+            // The game could not be reopened: stop here so the recovery service restarts the bot, never trade on a closed game.
+            Log(e.Message);
+            if (TradeConcluded)
+            {
+                detail.IsProcessing = false; // this customer already has the result: no requeue, no second message
+            }
+            else if (ClonesSent)
+            {
+                // Part of the clones were already traded: end the order, a requeue would send them again.
+                detail.IsProcessing = false;
+                detail.SendNotification(this, $"Oops! Something happened. Canceling the trade: {PokeTradeResult.ExceptionConnection}.");
+                detail.TradeCanceled(this, PokeTradeResult.ExceptionConnection);
+            }
+            else
+            {
+                HandleAbortedTrade(detail, type, priority, PokeTradeResult.ExceptionConnection);
+            }
+            throw;
+        }
         catch (Exception e)
         {
             Log(e.Message);
@@ -252,6 +335,29 @@ public class PokeTradeBotLGPE(PokeTradeHub<PB7> Hub, PokeBotState Config) : Poke
         }
 
         HandleAbortedTrade(detail, type, priority, result);
+    }
+
+    // Set once the customer has the final result of the current trade (finished, or canceled as not found).
+    private bool TradeConcluded;
+
+    // Set once a clone trade has sent at least one clone: from then on a failed game start must not requeue the customer.
+    private bool ClonesSent;
+
+    // Connection drop count when the search for the partner started.
+    private int DropsAtSearchStart;
+
+    // Most rounds a menu loop runs before the game is restarted (opening the menu normally takes 1 or 2).
+    private const int MaxMenuTries = 15;
+
+    // The menu steps before going online had no limit: with something covering the game they pressed buttons forever.
+    // No partner is connected at this point, so restart the game and let the customer be requeued.
+    private async Task<PokeTradeResult> RestartAfterStuckMenu(CancellationToken token)
+    {
+        Log("The menu did not open after several tries. Restarting the game.");
+        TradeProgressChanged?.Invoke(0);
+        await RestartGameLGPE(Hub.Config, token).ConfigureAwait(false);
+        SeenConnectionDrops = SwitchConnection.ConnectionDrops; // the game was just reopened, earlier drops don't matter
+        return PokeTradeResult.RecoverStart;
     }
 
     private void HandleAbortedTrade(PokeTradeDetail<PB7> detail, PokeRoutineType type, uint priority, PokeTradeResult result)
@@ -313,8 +419,11 @@ public class PokeTradeBotLGPE(PokeTradeHub<PB7> Hub, PokeBotState Config) : Poke
             Log("Opening Menu...");
             TradeProgressChanged?.Invoke(5);
 
+            int menuTries = 0;
             while (BitConverter.ToUInt16(await SwitchConnection.ReadBytesMainAsync(ScreenOff, 4, token), 0) != menuscreen)
             {
+                if (++menuTries > MaxMenuTries)
+                    return await RestartAfterStuckMenu(token).ConfigureAwait(false);
                 await Click(B, 2000, token);
                 await Click(X, 2000, token);
             }
@@ -323,21 +432,30 @@ public class PokeTradeBotLGPE(PokeTradeHub<PB7> Hub, PokeBotState Config) : Poke
 
             await SetStick(SwitchStick.RIGHT, 30000, 0, 0, token).ConfigureAwait(false);
             await SetStick(SwitchStick.RIGHT, 0, 0, 0, token).ConfigureAwait(false);
+            int communicateTries = 0;
             while (BitConverter.ToUInt16(await SwitchConnection.ReadBytesMainAsync(ScreenOff, 2, token), 0) == menuscreen || BitConverter.ToUInt16(await SwitchConnection.ReadBytesMainAsync(ScreenOff, 4, token), 0) == waitingtotradescreen)
             {
+                if (++communicateTries > MaxMenuTries)
+                    return await RestartAfterStuckMenu(token).ConfigureAwait(false);
                 await Click(A, 1000, token);
                 if (BitConverter.ToUInt16(await SwitchConnection.ReadBytesMainAsync(ScreenOff, 2, token), 0) == savescreen || BitConverter.ToUInt16(await SwitchConnection.ReadBytesMainAsync(ScreenOff, 2, token), 0) == savescreen2)
                 {
+                    int backTries = 0;
                     while (!await IsOnOverworldStandard(token))
                     {
+                        if (++backTries > MaxMenuTries * 2) // one press a second here, so allow twice as many
+                            return await RestartAfterStuckMenu(token).ConfigureAwait(false);
                         await Click(B, 1000, token);
                     }
                     await Click(X, 2000, token).ConfigureAwait(false);
                     Log("Opening Menu...");
                     TradeProgressChanged?.Invoke(5);
 
+                    menuTries = 0;
                     while (BitConverter.ToUInt16(await SwitchConnection.ReadBytesMainAsync(ScreenOff, 4, token), 0) != menuscreen)
                     {
+                        if (++menuTries > MaxMenuTries)
+                            return await RestartAfterStuckMenu(token).ConfigureAwait(false);
                         await Click(B, 2000, token);
                         await Click(X, 2000, token);
                     }
@@ -375,6 +493,7 @@ public class PokeTradeBotLGPE(PokeTradeHub<PB7> Hub, PokeBotState Config) : Poke
             break;
         }
 
+        DropsAtSearchStart = SwitchConnection.ConnectionDrops; // drops before this point were answered by a restart above
         poke.TradeSearching(this);
         Log($"Searching for user {poke.Trainer.TrainerName}");
         TradeProgressChanged?.Invoke(48);
@@ -388,6 +507,7 @@ public class PokeTradeBotLGPE(PokeTradeHub<PB7> Hub, PokeBotState Config) : Poke
             await Task.Delay(100, token);
             if (btimeout.ElapsedMilliseconds >= 45_000)
             {
+                TradeConcluded = true;
                 poke.TradeCanceled(this, PokeTradeResult.NoTrainerFound);
                 Log($"{poke.Trainer.TrainerName} not found");
 
@@ -448,12 +568,14 @@ public class PokeTradeBotLGPE(PokeTradeHub<PB7> Hub, PokeBotState Config) : Poke
         if (poke.Type == PokeTradeType.Dump)
         {
             var result = await ProcessDumpTradeAsync(poke, token).ConfigureAwait(false);
+            TradeConcluded = result == PokeTradeResult.Success;
             await ExitTrade(false, token).ConfigureAwait(false);
             return result;
         }
         if (poke.Type == PokeTradeType.Clone)
         {
             var result = await ProcessCloneTradeAsync(poke, sav, token);
+            TradeConcluded = result is PokeTradeResult.Success or PokeTradeResult.NoTrainerFound;
             await ExitTrade(false, token);
             return result;
         }
@@ -502,6 +624,7 @@ public class PokeTradeBotLGPE(PokeTradeHub<PB7> Hub, PokeBotState Config) : Poke
 
 
         UpdateCountsAndExport(poke, received, toSend);
+        TradeConcluded = true;
         poke.TradeFinished(this, received);
 
         // Still need to wait out the trade animation.
@@ -626,8 +749,11 @@ public class PokeTradeBotLGPE(PokeTradeHub<PB7> Hub, PokeBotState Config) : Poke
         Log("Opening Menu...");
         TradeProgressChanged?.Invoke(5);
 
+        int menuTries = 0;
         while (BitConverter.ToUInt16(await SwitchConnection.ReadBytesMainAsync(ScreenOff, 4, token), 0) != menuscreen)
         {
+            if (++menuTries > MaxMenuTries)
+                return await RestartAfterStuckMenu(token).ConfigureAwait(false);
             await Click(B, 2000, token);
             await Click(X, 2000, token);
         }
@@ -636,21 +762,30 @@ public class PokeTradeBotLGPE(PokeTradeHub<PB7> Hub, PokeBotState Config) : Poke
 
         await SetStick(SwitchStick.RIGHT, 30000, 0, 0, token).ConfigureAwait(false);
         await SetStick(SwitchStick.RIGHT, 0, 0, 0, token).ConfigureAwait(false);
+        int communicateTries = 0;
         while (BitConverter.ToUInt16(await SwitchConnection.ReadBytesMainAsync(ScreenOff, 2, token), 0) == menuscreen || BitConverter.ToUInt16(await SwitchConnection.ReadBytesMainAsync(ScreenOff, 4, token), 0) == waitingtotradescreen)
         {
+            if (++communicateTries > MaxMenuTries)
+                return await RestartAfterStuckMenu(token).ConfigureAwait(false);
             await Click(A, 1000, token);
             if (BitConverter.ToUInt16(await SwitchConnection.ReadBytesMainAsync(ScreenOff, 2, token), 0) == savescreen || BitConverter.ToUInt16(await SwitchConnection.ReadBytesMainAsync(ScreenOff, 2, token), 0) == savescreen2)
             {
+                int backTries = 0;
                 while (!await IsOnOverworldStandard(token))
                 {
+                    if (++backTries > MaxMenuTries * 2) // one press a second here, so allow twice as many
+                        return await RestartAfterStuckMenu(token).ConfigureAwait(false);
                     await Click(B, 1000, token);
                 }
                 await Click(X, 2000, token).ConfigureAwait(false);
                 Log("Opening Menu...");
                 TradeProgressChanged?.Invoke(5);
 
+                menuTries = 0;
                 while (BitConverter.ToUInt16(await SwitchConnection.ReadBytesMainAsync(ScreenOff, 4, token), 0) != menuscreen)
                 {
+                    if (++menuTries > MaxMenuTries)
+                        return await RestartAfterStuckMenu(token).ConfigureAwait(false);
                     await Click(B, 2000, token);
                     await Click(X, 2000, token);
                 }
@@ -682,6 +817,7 @@ public class PokeTradeBotLGPE(PokeTradeHub<PB7> Hub, PokeBotState Config) : Poke
             await Task.Delay(100, token);
             if (btimeout.ElapsedMilliseconds >= 45_000)
             {
+                TradeConcluded = true;
                 detail.TradeCanceled(this, PokeTradeResult.NoTrainerFound);
                 Log($"{detail.Trainer.TrainerName} not found");
                 TradeProgressChanged?.Invoke(0);
@@ -749,8 +885,10 @@ public class PokeTradeBotLGPE(PokeTradeHub<PB7> Hub, PokeBotState Config) : Poke
                 await ExitTrade(false, token).ConfigureAwait(false);
                 return PokeTradeResult.RoutineCancel;
             }
+            ClonesSent = true;
             await Task.Delay(30_000, token);
         }
+        TradeConcluded = true; // all clones were sent: a failed game restart below must not requeue this customer
         await ExitTrade(false, token);
         return PokeTradeResult.Success;
     }

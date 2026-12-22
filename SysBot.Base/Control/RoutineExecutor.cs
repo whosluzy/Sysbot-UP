@@ -83,5 +83,11 @@ namespace SysBot.Base
         public abstract Task SetController(ControllerType Controller, CancellationToken token);
 
         public abstract void SoftStop();
+
+        /// <summary>
+        /// Undoes <see cref="SoftStop"/> on a bot that is still running, so it takes work again without a stop and start.
+        /// False when this bot can't do that (the caller then starts it the old way).
+        /// </summary>
+        public virtual bool SoftResume() => false;
     }
 }

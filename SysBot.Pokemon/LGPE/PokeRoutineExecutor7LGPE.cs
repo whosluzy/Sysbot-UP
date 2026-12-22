@@ -2,6 +2,7 @@ using PKHeX.Core;
 using SysBot.Base;
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using static SysBot.Base.SwitchButton;
@@ -175,8 +176,21 @@ public abstract class PokeRoutineExecutor7LGPE : PokeRoutineExecutor<PB7>
 
     public async Task RestartGameLGPE(PokeTradeHubConfig config, CancellationToken token)
     {
-        await CloseGame(config, token);
-        await StartGame(config, token);
+        // A launch that does not reach the overworld is tried again from a closed game (2 more times) before giving up.
+        const int maxTries = 3;
+        for (int attempt = 1; ; attempt++)
+        {
+            await CloseGame(config, token);
+            try
+            {
+                await StartGame(config, token);
+                return;
+            }
+            catch (GameStartFailedException e) when (attempt < maxTries)
+            {
+                Log($"{e.Message} Closing and starting the game again (try {attempt + 1} of {maxTries}).");
+            }
+        }
     }
 
     public async Task SetLure(bool activate, CancellationToken token)
@@ -205,6 +219,9 @@ public abstract class PokeRoutineExecutor7LGPE : PokeRoutineExecutor<PB7>
         var cmd = SwitchCommand.Configure(SwitchConfigureParameter.mainLoopSleepTime, value, UseCRLF);
         await Connection.SendAsync(cmd, token).ConfigureAwait(false);
     }
+
+    // Longest StartGame waits for the overworld before it reports a failed start.
+    private const int MaxStartGameWaitMs = 180_000;
 
     public async Task StartGame(PokeTradeHubConfig config, CancellationToken token)
     {
@@ -242,8 +259,14 @@ public abstract class PokeRoutineExecutor7LGPE : PokeRoutineExecutor<PB7>
         await Task.Delay(4_000 + timing.ExtraTimeLoadGame, token).ConfigureAwait(false);
         await DetachController(token).ConfigureAwait(false);
 
+        // This wait had no limit: with the game not open (launch blocked, presses lost in a Wi-Fi drop) it pressed A forever.
+        var wait = Stopwatch.StartNew();
         while (!await IsOnOverworldStandard(token).ConfigureAwait(false))
+        {
+            if (wait.ElapsedMilliseconds >= MaxStartGameWaitMs)
+                throw new GameStartFailedException("The game did not reach the overworld 3 minutes after it was started.");
             await Click(A, 1_000, token).ConfigureAwait(false);
+        }
 
         Log("Back in the overworld!");
     }

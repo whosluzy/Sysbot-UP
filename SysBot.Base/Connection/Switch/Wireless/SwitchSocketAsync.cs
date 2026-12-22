@@ -109,9 +109,39 @@ public sealed class SwitchSocketAsync : SwitchSocket, ISwitchConnectionAsync
 
     public async Task<byte[]> PixelPeek(CancellationToken token)
     {
-        await SendAsync(SwitchCommand.PixelPeek(), token).ConfigureAwait(false);
-        await Task.Delay((Connection.ReceiveBufferSize / DelayFactor) + BaseDelay, token).ConfigureAwait(false);
-        var data = await FlexRead(token).ConfigureAwait(false);
+        // A screenshot and the bot's own reads use the same socket: without a lock each took the other's answer.
+        // Bounded wait, so a screenshot never queues behind a long reconnect and never holds up the bot.
+        if (!await _ioLock.WaitAsync(PixelPeekLockWaitMs, token).ConfigureAwait(false))
+        {
+            LogError("Screenshot skipped: the connection is busy (the bot is reading or reconnecting).");
+            return [];
+        }
+
+        byte[] data;
+        try
+        {
+            // Hard limit for the whole screenshot: FlexRead waits for data with no limit of its own, and while the lock
+            // is held every read of the bot waits. FlexRead checks the token on each round (its delay).
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            deadline.CancelAfter(PixelPeekDeadlineMs);
+            try
+            {
+                await SendAsync(SwitchCommand.PixelPeek(), deadline.Token).ConfigureAwait(false);
+                await Task.Delay((Connection.ReceiveBufferSize / DelayFactor) + BaseDelay, deadline.Token).ConfigureAwait(false);
+                data = await FlexRead(deadline.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                LogError($"Screenshot gave no complete answer in {PixelPeekDeadlineMs / 1000} s. Giving up on it.");
+                // The rest of that answer is still owed on this socket: throw it away, or the bot's next read would get it.
+                DropConnection();
+                return [];
+            }
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
 
         try
         {
@@ -166,25 +196,34 @@ public sealed class SwitchSocketAsync : SwitchSocket, ISwitchConnectionAsync
 
     public async Task<byte[]> ReadRaw(byte[] command, int length, CancellationToken token)
     {
-        await SendAsync(command, token).ConfigureAwait(false);
-        var buffer = new byte[length];
-        // Same wait limit as the other reads: an answer that never comes (Wi-Fi gone after the request was delivered)
-        // left the bot waiting forever. Report it as a connection error so the bot's own reconnect/recovery takes over.
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-        timeout.CancelAfter(TimeSpan.FromSeconds(ReadTimeoutSeconds));
+        // One request + answer at a time on the socket (see _ioLock). The read time limit starts once the lock is held.
+        await _ioLock.WaitAsync(token).ConfigureAwait(false);
         try
         {
-            await Connection.ReceiveAsync(buffer, timeout.Token).ConfigureAwait(false);
+            await SendAsync(command, token).ConfigureAwait(false);
+            var buffer = new byte[length];
+            // Same wait limit as the other reads: an answer that never comes (Wi-Fi gone after the request was delivered)
+            // left the bot waiting forever. Report it as a connection error so the bot's own reconnect/recovery takes over.
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+            timeout.CancelAfter(TimeSpan.FromSeconds(ReadTimeoutSeconds));
+            try
+            {
+                await Connection.ReceiveAsync(buffer, timeout.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                LogError($"ReadRaw: no answer from the console in {ReadTimeoutSeconds} s. Treating the connection as dropped.");
+                // Throw the silent socket away: it still says "connected", and a late answer on it would be read as the answer
+                // to a later command. The next command then fails at once and the normal reconnect opens a new connection.
+                DropConnection();
+                throw new SocketException((int)SocketError.TimedOut);
+            }
+            return buffer;
         }
-        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        finally
         {
-            LogError($"ReadRaw: no answer from the console in {ReadTimeoutSeconds} s. Treating the connection as dropped.");
-            // Throw the silent socket away: it still says "connected", and a late answer on it would be read as the answer
-            // to a later command. The next command then fails at once and the normal reconnect opens a new connection.
-            DropConnection();
-            throw new SocketException((int)SocketError.TimedOut);
+            _ioLock.Release();
         }
-        return buffer;
     }
 
     public override void Reset()
@@ -286,9 +325,29 @@ public sealed class SwitchSocketAsync : SwitchSocket, ISwitchConnectionAsync
     private readonly SemaphoreSlim _reconnectLock = new(1, 1);
     private bool _dropped;
 
+    // Held for each full request + answer (reads and screenshots), so two readers can't take each other's bytes.
+    // Plain sends (clicks, pokes) don't take it. Nothing that holds it calls something else that takes it:
+    // ReconnectAsync, which runs inside a read, only sends.
+    private readonly SemaphoreSlim _ioLock = new(1, 1);
+    private const int PixelPeekLockWaitMs = 5_000;
+    private const int PixelPeekDeadlineMs = 10_000;
+
     public int ConnectionDrops { get; private set; }
 
     private async Task<byte[]> ReadBytesFromCmdAsync(byte[] cmd, int length, CancellationToken token)
+    {
+        await _ioLock.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            return await ReadBytesFromCmdLockedAsync(cmd, length, token).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    private async Task<byte[]> ReadBytesFromCmdLockedAsync(byte[] cmd, int length, CancellationToken token)
     {
         _dropped = false;
         var result = await ReadBytesFromCmdOnceAsync(cmd, length, token).ConfigureAwait(false);

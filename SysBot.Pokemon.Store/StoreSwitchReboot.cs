@@ -18,6 +18,9 @@ public interface ISwitchPanel
     /// <summary>The trade bot has finished its last trade and sits in its Idle routine.</summary>
     bool IsIdle { get; }
 
+    /// <summary>The Idle pressed for the reboot still holds (nobody pressed Resume since).</summary>
+    bool IsPaused { get; }
+
     /// <summary>The panel's Idle: the bot finishes the trade it is on, then takes no new one. False if it isn't running
     /// or is already idle (then the owner is handling it).</summary>
     bool Idle();
@@ -33,6 +36,10 @@ public interface ISwitchPanel
 
     /// <summary>Tells the program's crash recovery (when it watches this bot) that the bot is stopped on purpose.</summary>
     void HoldRecovery(bool hold);
+
+    /// <summary>Starts the bot again if it crashed (its last run ended with an error and nobody asked it to stop).
+    /// Does nothing on a running or stopping bot, or on one that was stopped on purpose.</summary>
+    void RestartIfCrashed();
 }
 
 /// <summary>Waits used by <see cref="StoreSwitchReboot.RebootAsync"/>.</summary>
@@ -141,6 +148,9 @@ public sealed class StoreSwitchReboot
         {
             if (!sw.IsRunning || sw.IsStopping)
                 return Skip(sw, log, "was stopped before its reboot");
+            // Resume was pressed while it waited: the bot trades again, so it must not be stopped in the middle of a trade.
+            if (!sw.IsPaused)
+                return Skip(sw, log, "was resumed before its reboot");
             if (DateTime.UtcNow >= idleBy)
             {
                 log($"{sw.Name} is still busy after {t.IdleWait.TotalMinutes:0} minutes. Rebooting it anyway.");
@@ -176,6 +186,9 @@ public sealed class StoreSwitchReboot
     private static bool Skip(ISwitchPanel sw, Action<string> log, string why)
     {
         sw.TradeAgain(); // never leave it set to Idle: the next time it starts, it trades as before
+        // A bot that crashed while it waited for the reboot looks the same as one the owner stopped. Start it again
+        // (after TradeAgain, which hands a crashed bot back); a bot stopped on purpose is left alone.
+        sw.RestartIfCrashed();
         log($"{sw.Name} {why}. Reboot skipped.");
         return false;
     }
@@ -188,6 +201,7 @@ internal sealed class BotSourcePanel(BotSource<PokeBotState> source, BotRecovery
     public bool IsRunning => source.IsRunning;
     public bool IsStopping => source.IsStopping;
     public bool IsIdle => source.Bot.Config.CurrentRoutineType == PokeRoutineType.Idle;
+    public bool IsPaused => source.IsPaused;
 
     public bool Idle()
     {
@@ -208,6 +222,17 @@ internal sealed class BotSourcePanel(BotSource<PokeBotState> source, BotRecovery
         source.Bot.Config.Initialize(routine);
         // A bot that crashed while it was set to Idle for the reboot is handed back to crash recovery, not left "stopped".
         source.ReleasePause();
+    }
+
+    public void RestartIfCrashed()
+    {
+        // StopRequested is still set after a Stop by the owner; after a crash while set to Idle, TradeAgain cleared it.
+        if (source.IsRunning || source.IsStopping || source.StopRequested || !source.LastRunFaulted)
+            return;
+        // Same as crash recovery: fresh connection, and the game reopens so it goes online again. If the console is
+        // still unreachable this start fails as an ordinary crash, which crash recovery retries.
+        source.Bot.PrepareForRecovery(true);
+        source.Start();
     }
 
     public void HoldRecovery(bool hold)

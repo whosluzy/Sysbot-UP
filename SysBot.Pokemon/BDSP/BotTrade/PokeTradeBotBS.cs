@@ -107,8 +107,37 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
         {
             await InitializeHardware(Hub.Config.Trade, token).ConfigureAwait(false);
 
+            // Back after a crash with the game closed (HOME menu) or on its title screen: identifying would fail on
+            // every recovery try and the game would never be opened. Only for a bot that identified its game before
+            // in this session, and never when a different title is running (wrong mode keeps failing as before).
+            var recovering = RestartGameOnStart && IdentifiedBefore;
+            if (recovering && IsNoApplicationTitle(await SwitchConnection.GetTitleID(token).ConfigureAwait(false)))
+            {
+                RestartGameOnStart = false; // started here, not reopened again below
+                recovering = false;
+                Log("Reconnected after a crash and no game is running: starting the game.");
+                await StartGame(Hub.Config, token).ConfigureAwait(false);
+            }
+
             Log("Identifying trainer data of the host console.");
-            var sav = await IdentifyTrainer(token).ConfigureAwait(false);
+            SAV8BS sav;
+            try
+            {
+                sav = await IdentifyTrainer(token).ConfigureAwait(false);
+            }
+            catch (Exception e) when (recovering && TrainerDataUnreadable
+                && e is not (OperationCanceledException or SocketException or GameStartFailedException))
+            {
+                // Our own game is running but the trainer data is not readable (title screen): reopen it once.
+                var title = await SwitchConnection.GetTitleID(token).ConfigureAwait(false);
+                if (title is not (BrilliantDiamondID or ShiningPearlID))
+                    throw;
+                RestartGameOnStart = false; // reopened here, not again below
+                Log($"{e.Message} The game is running but not loaded: reopening it once.");
+                await ReOpenGame(Hub.Config, token).ConfigureAwait(false);
+                sav = await IdentifyTrainer(token).ConfigureAwait(false);
+            }
+            IdentifiedBefore = true;
             RecentTrainerCache.SetRecentTrainer(sav);
 
             // Find the Union Room flags before checking them: checked first, the check read memory address 0, which
@@ -141,11 +170,25 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
         await HardStop().ConfigureAwait(false);
     }
 
+    // True once this bot has identified its game in this session (the bot object survives recovery restarts).
+    private bool IdentifiedBefore;
+
+    // What the console reports as the running title when no application is open: nothing or all zeros.
+    private static bool IsNoApplicationTitle(string title) => title.Length == 0 || title.All(c => c == '0');
+
     public override async Task RebootAndStop(CancellationToken t)
     {
         Hub.Queues.Info.CleanStuckTrades();
         await Task.Delay(2_000, t).ConfigureAwait(false);
-        await ReOpenGame(Hub.Config, t).ConfigureAwait(false);
+        try
+        {
+            await ReOpenGame(Hub.Config, t).ConfigureAwait(false);
+        }
+        catch (GameStartFailedException ex) when (!IdentifiedBefore)
+        {
+            // Before the first identify the scene check may read the other version's address: carry on, MainLoop identifies the game.
+            Log($"{ex.Message} The game was not identified yet; continuing to the main loop.");
+        }
         await HardStop().ConfigureAwait(false);
         await Task.Delay(2_000, t).ConfigureAwait(false);
         if (!t.IsCancellationRequested)
@@ -350,6 +393,7 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
 
         // We'll keep watching B1S1 for a change to indicate a trade started -> should try quitting at that point.
         var oldEC = await SwitchConnection.ReadBytesAbsoluteAsync(BoxStartOffset, 8, token).ConfigureAwait(false);
+        ConfirmStartEC = oldEC;
 
         await Click(A, 3_000, token).ConfigureAwait(false);
         for (int i = 0; i < Hub.Config.Trade.TradeConfiguration.MaxTradeConfirmTime; i++)
@@ -431,7 +475,23 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
             // No drop check here: the customer is already out of the queue, and an error in a restart at this point
             // would lose their turn. The trade itself checks first thing, where an error requeues them.
             if (detail.Type != PokeTradeType.Random || !Hub.Config.Distribution.RemainInUnionRoomBDSP)
-                await RestartGameIfCantLeaveUnionRoom(token).ConfigureAwait(false);
+            {
+                try
+                {
+                    await RestartGameIfCantLeaveUnionRoom(token).ConfigureAwait(false);
+                }
+                catch (GameStartFailedException e)
+                {
+                    // The game could not be started and this customer is already out of the queue: give the turn
+                    // back the same way a failed trade does, then let the bot crash into the recovery service.
+                    Log(e.Message);
+                    if (detail.Type == PokeTradeType.Batch)
+                        await HandleAbortedBatchTrade(detail, type, priority, PokeTradeResult.ExceptionInternal, token).ConfigureAwait(false);
+                    else
+                        HandleAbortedTrade(detail, type, priority, PokeTradeResult.ExceptionInternal);
+                    throw;
+                }
+            }
 
             string tradetype = $" ({detail.Type})";
             Log($"Starting next {type}{tradetype} Bot Trade. Getting data...");
@@ -1206,6 +1266,8 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
     private async Task PerformTrade(SAV8BS sav, PokeTradeDetail<PB8> detail, PokeRoutineType type, uint priority, CancellationToken token)
     {
         PokeTradeResult result;
+        var dropsBefore = SwitchConnection.ConnectionDrops;
+        ConfirmStartEC = null;
         try
         {
             detail.IsProcessing = true;
@@ -1214,6 +1276,17 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
                 result = await PerformBatchTrade(sav, detail, token).ConfigureAwait(false);
             else
                 result = await PerformLinkCodeTrade(sav, detail, token).ConfigureAwait(false);
+
+            // The console dropped its connection during this trade, so the game lost the trade session: that is not
+            // the customer's fault. Use the connection-error result, which requeues them once. Single trades only.
+            if (detail.Type != PokeTradeType.Batch
+                && result is (PokeTradeResult.TrainerTooSlow or PokeTradeResult.TrainerLeft or PokeTradeResult.TrainerOfferCanceledQuick)
+                && SwitchConnection.ConnectionDrops != dropsBefore
+                && await SentPokemonStillInBox(token).ConfigureAwait(false))
+            {
+                Log($"The console dropped its connection during this trade ({result}). Treating it as a connection error.");
+                result = PokeTradeResult.ExceptionConnection;
+            }
 
             // Counted across customers; DoTrades waits before the next one when it happens twice in a row.
             if (result == PokeTradeResult.RecoverEnterUnionRoom && ++UnionRoomEntryFailures >= 2)
@@ -1237,6 +1310,18 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
                 HandleAbortedTrade(detail, type, priority, result);
             throw;
         }
+        catch (GameStartFailedException e)
+        {
+            // The game could not be started again. Give the customer the turn back like any internal error, then
+            // let the bot crash so the recovery service restarts it instead of trading against a closed game.
+            Log(e.Message);
+            result = PokeTradeResult.ExceptionInternal;
+            if (detail.Type == PokeTradeType.Batch)
+                await HandleAbortedBatchTrade(detail, type, priority, result, token).ConfigureAwait(false);
+            else
+                HandleAbortedTrade(detail, type, priority, result);
+            throw;
+        }
         catch (Exception e)
         {
             Log(e.Message);
@@ -1250,6 +1335,27 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
         {
             // Ensure processing flag is reset
             detail.IsProcessing = false;
+        }
+    }
+
+    // Box 1 Slot 1 as it was right before the trade was confirmed; null while this trade has not reached that step.
+    private byte[]? ConfirmStartEC;
+
+    // A drop can hide a trade that did go through (the "still talking" check answers late, after the customer has
+    // left with the Pokémon). Requeueing that customer would deliver twice, so the result is only changed while the
+    // box still holds what it held before confirming. A failed read counts as "not sure": the result stays as it was.
+    private async Task<bool> SentPokemonStillInBox(CancellationToken token)
+    {
+        if (ConfirmStartEC is not { } before)
+            return true; // the trade never got as far as confirming
+        try
+        {
+            var now = await SwitchConnection.ReadBytesAbsoluteAsync(BoxStartOffset, 8, token).ConfigureAwait(false);
+            return now.SequenceEqual(before);
+        }
+        catch (Exception)
+        {
+            return false;
         }
     }
 
@@ -1767,8 +1873,18 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
 
     private async Task RestartGameBDSP(CancellationToken token)
     {
-        await ReOpenGame(Hub.Config, token).ConfigureAwait(false);
-        await InitializeSessionOffsets(token).ConfigureAwait(false);
+        // The box offset not resolving after a restart means the game is not really loaded: restart again (3 tries in
+        // all) instead of trading against address 0, then report the failed start.
+        for (int attempt = 1; ; attempt++)
+        {
+            await ReOpenGame(Hub.Config, token).ConfigureAwait(false);
+            await InitializeSessionOffsets(token).ConfigureAwait(false);
+            if (BoxStartOffset != 0 || token.IsCancellationRequested)
+                break;
+            if (attempt >= 3)
+                throw new GameStartFailedException("The game's memory could not be read after it was restarted.");
+            Log("The game's memory could not be read after the restart. Restarting it again.");
+        }
         SeenConnectionDrops = SwitchConnection.ConnectionDrops; // a freshly opened game starts offline; drops up to here are covered
     }
 

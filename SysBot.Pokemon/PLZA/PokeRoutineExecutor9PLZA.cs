@@ -257,9 +257,27 @@ public abstract class PokeRoutineExecutor9PLZA(PokeBotState Config) : PokeRoutin
     public async Task ReOpenGame(PokeTradeHubConfig config, CancellationToken token)
     {
         Log("Error detected, restarting the game!");
-        await CloseGame(config, token).ConfigureAwait(false);
-        await StartGame(config, token).ConfigureAwait(false);
+        // StartGame gives up when the game does not reach the overworld in time (a press was lost, a dialog is in the
+        // way). Close and start again from a known state, 3 tries in all; after the last one the caller gets the exception.
+        for (int attempt = 1; ; attempt++)
+        {
+            await CloseGame(config, token).ConfigureAwait(false);
+            try
+            {
+                await StartGame(config, token).ConfigureAwait(false);
+                return;
+            }
+            catch (GameStartFailedException ex) when (attempt < MaxGameStartAttempts)
+            {
+                Log($"{ex.Message} Closing and starting the game again (attempt {attempt + 1} of {MaxGameStartAttempts}).");
+            }
+        }
     }
+
+    private const int MaxGameStartAttempts = 3;
+
+    // Longest StartGame waits for the overworld after its scripted presses (it used to wait with no limit).
+    private const int GameStartWaitLimitMs = 180_000;
 
     public async Task SetBoxPokemonAbsolute(ulong offset, PA9 pkm, CancellationToken token, ITrainerInfo? sav = null)
     {
@@ -352,9 +370,14 @@ public abstract class PokeRoutineExecutor9PLZA(PokeBotState Config) : PokeRoutin
             await Click(A, 1_000, token).ConfigureAwait(false);
         }
 
+        // Bounded in both AvoidSystemUpdate modes: about 3 minutes by the clock, then give up so the caller can close
+        // and start the game again instead of waiting here forever.
+        var waited = System.Diagnostics.Stopwatch.StartNew();
         int timer = 60_000;
         while (!await IsOnOverworldTitle(token).ConfigureAwait(false))
         {
+            if (waited.ElapsedMilliseconds > GameStartWaitLimitMs)
+                throw new GameStartFailedException("The game did not reach the overworld after being started.");
             await Task.Delay(1_000, token).ConfigureAwait(false);
             timer -= 1_000;
             if (timer <= 0 && !timing.AvoidSystemUpdate)
@@ -362,6 +385,8 @@ public abstract class PokeRoutineExecutor9PLZA(PokeBotState Config) : PokeRoutin
                 Log("Still not in the game, initiating rescue protocol!");
                 while (!await IsOnOverworldTitle(token).ConfigureAwait(false))
                 {
+                    if (waited.ElapsedMilliseconds > GameStartWaitLimitMs)
+                        throw new GameStartFailedException("The game did not reach the overworld after being started (rescue presses did not help).");
                     await Click(A, 6_000, token).ConfigureAwait(false);
                 }
 
