@@ -547,73 +547,142 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
 
     #region Online Connection & Portal
 
+    // How long to wait for the game to show as online after choosing Faraway Players.
+    private const int ConnectWaitSeconds = 20;
+    private const int ConnectSecondWaitSeconds = 10; // second round: then answer whatever is on screen...
+    private const int ConnectAfterAnswerSeconds = 50; // ...and give a slow connection its full time
+    private const int ConnectRounds = 3;
+
+    /// <summary>
+    /// Goes online and opens the Link Code entry of Link Trade (Faraway Players).
+    /// </summary>
+    /// <remarks>
+    /// Dec 22 2026: once connected the game shows "You're now connected to the internet", and the online check can keep
+    /// answering "no" until that message is closed. A check that stays "no" is therefore not a failed connection: close
+    /// whatever is on screen by going back to the overworld (the game stays online) and look again from the menu.
+    /// Do NOT restart the game for this. v8.0.65 did, and a fresh game is offline again and shows the same message, so
+    /// the bot restarted the game forever and then waited for a soft ban that never happened.
+    /// </remarks>
     private async Task<bool> ConnectAndEnterPortal(CancellationToken token)
     {
-        if (!await CheckIfOnOverworld(token).ConfigureAwait(false))
-            await RecoverToOverworld(token).ConfigureAwait(false);
-
-        await Click(X, 3_000, token).ConfigureAwait(false); // Load Menu
-
-        await Click(DUP, 1_000, token).ConfigureAwait(false);
-        await Click(A, 2_000, token).ConfigureAwait(false);
-        await Click(DRIGHT, 1_000, token).ConfigureAwait(false);
-        await Click(DRIGHT, 1_000, token).ConfigureAwait(false);
-        await Click(A, 1_000, token).ConfigureAwait(false);
-        await Click(DRIGHT, 1_000, token).ConfigureAwait(false);
-
-        bool wasAlreadyConnected = await CheckIfConnectedOnline(token).ConfigureAwait(false);
-
-        if (wasAlreadyConnected)
+        for (int round = 1; round <= ConnectRounds; round++)
         {
-            await Click(A, 1_000, token).ConfigureAwait(false);
-            await Click(A, 1_000, token).ConfigureAwait(false);
-            await Task.Delay(1_000, token).ConfigureAwait(false);
-            _consecutiveConnectionFailures = 0;
-        }
-        else
-        {
-            await Click(A, 1_000, token).ConfigureAwait(false);
+            if (!await CheckIfOnOverworld(token).ConfigureAwait(false))
+                await RecoverToOverworld(token).ConfigureAwait(false);
 
-            int attempts = 0;
-            int delayMs = 1_000; // Start with 1 second delay
-            while (!await CheckIfConnectedOnline(token).ConfigureAwait(false))
+            await Click(X, 3_000, token).ConfigureAwait(false); // Load Menu
+
+            await Click(DUP, 1_000, token).ConfigureAwait(false);
+            await Click(A, 2_000, token).ConfigureAwait(false);
+            await Click(DRIGHT, 1_000, token).ConfigureAwait(false);
+            await Click(DRIGHT, 1_000, token).ConfigureAwait(false);
+            await Click(A, 1_000, token).ConfigureAwait(false);
+            await Click(DRIGHT, 1_000, token).ConfigureAwait(false);
+
+            if (await CheckIfConnectedOnline(token).ConfigureAwait(false))
             {
-                // Use exponential backoff for retries to handle degraded connection conditions
-                await Task.Delay(delayMs, token).ConfigureAwait(false);
-
-                if (++attempts > 30)
-                {
-                    _consecutiveConnectionFailures++;
-                    Log($"Failed to connect online. Consecutive failures: {_consecutiveConnectionFailures}");
-
-                    // A customer is in this trade: never wait here. The caller requeues them right away, and the
-                    // soft ban wait is done in DoTrades before the next customer is taken. The count keeps growing
-                    // until a connect succeeds, so the wait gets longer while the failures continue.
-                    if (_consecutiveConnectionFailures >= 3)
-                        _connectionWaitPending = true;
-
-                    return false;
-                }
-
-                // Exponential backoff: increase delay after every 5 failed attempts
-                // This helps with degraded network conditions after multiple trades
-                if (attempts % 5 == 0 && delayMs < 3_000)
-                {
-                    delayMs += 500; // Increment by 500ms every 5 attempts
-                    Log($"Connection attempt {attempts}, increasing retry delay to {delayMs}ms");
-                }
+                // Already online: no message in the way.
+                if (round > 1)
+                    Log("The game is online. A message on screen was hiding it.");
+                await Click(A, 1_000, token).ConfigureAwait(false);
+                await Click(A, 1_000, token).ConfigureAwait(false);
+                await Task.Delay(1_000, token).ConfigureAwait(false);
+                ConnectSucceeded();
+                return true;
             }
-            await Task.Delay(8_000 + Hub.Config.Timings.ExtraTimeConnectOnline, token).ConfigureAwait(false);
-            Log("Connected online.");
-            _consecutiveConnectionFailures = 0;
-            _connectionWaitPending = false;
 
             await Click(A, 1_000, token).ConfigureAwait(false);
-            await Click(A, 1_000, token).ConfigureAwait(false);
-            await Task.Delay(3_000, token).ConfigureAwait(false);
+
+            if (await WaitUntilOnline(round == 1 ? ConnectWaitSeconds : ConnectSecondWaitSeconds, token).ConfigureAwait(false))
+            {
+                await Task.Delay(8_000 + Hub.Config.Timings.ExtraTimeConnectOnline, token).ConfigureAwait(false);
+                Log("Connected online.");
+                await Click(A, 1_000, token).ConfigureAwait(false);
+                await Click(A, 1_000, token).ConfigureAwait(false);
+                await Task.Delay(3_000, token).ConfigureAwait(false);
+                ConnectSucceeded();
+                return true;
+            }
+
+            if (round == 1)
+            {
+                Log($"The game doesn't show as online after {ConnectWaitSeconds} seconds. Closing any message on screen and checking again...");
+            }
+            else
+            {
+                // Closing the message didn't help, so the game is still offline. It may be asking something first
+                // ("...your game will be saved. OK?", the cursor is on Yes): press A once and give it its full time.
+                await Click(A, 1_000, token).ConfigureAwait(false);
+                await WaitUntilOnline(ConnectAfterAnswerSeconds, token).ConfigureAwait(false);
+            }
+
+            // Which screen this is isn't known here, so always leave and come back in through the menu.
+            await BackOutToOverworld(token).ConfigureAwait(false);
+            if (round > 1 && !await CheckIfConnectedOnline(token).ConfigureAwait(false))
+                break;
         }
 
+        _consecutiveConnectionFailures++;
+        Log($"Failed to connect online. Consecutive failures: {_consecutiveConnectionFailures}");
+
+        // A customer is in this trade: never wait here. The caller requeues them right away, and the wait is done in
+        // DoTrades before the next customer is taken. The count keeps growing until a connect succeeds, so the wait
+        // gets longer while the failures continue.
+        if (_consecutiveConnectionFailures >= ConnectFailuresBeforeWait)
+            _connectionWaitPending = true;
+
+        return false;
+    }
+
+    private const int ConnectFailuresBeforeWait = 3;
+
+    private void ConnectSucceeded()
+    {
+        _consecutiveConnectionFailures = 0;
+        _connectionWaitPending = false;
+    }
+
+    private async Task<bool> WaitUntilOnline(int seconds, CancellationToken token)
+    {
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (!await CheckIfConnectedOnline(token).ConfigureAwait(false))
+        {
+            if (waited.Elapsed.TotalSeconds >= seconds)
+                return false;
+            await Task.Delay(1_000, token).ConfigureAwait(false);
+        }
         return true;
+    }
+
+    /// <summary>
+    /// Closes a message and leaves the menus with B only, the way the bot leaves Link Trade after every trade, so the game
+    /// stays online. B never confirms anything or opens the Link Code keypad. <see cref="RecoverToOverworld"/>, which also
+    /// tries A and restarts the game as a last resort, takes over only when B is not enough.
+    /// </summary>
+    private async Task BackOutToOverworld(CancellationToken token)
+    {
+        StartFromOverworld = true;
+        for (int i = 0; i < 15; i++)
+        {
+            if (await CheckIfOnOverworld(token).ConfigureAwait(false))
+                return;
+            await Click(B, 1_000, token).ConfigureAwait(false);
+        }
+        await RecoverToOverworld(token).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// After going online really failed. The bot is back in the overworld and the trade is requeued. The game itself is
+    /// reopened only on every third failure in a row, in case the game is what is stuck.
+    /// </summary>
+    private async Task RecoverFromFailedConnect(CancellationToken token)
+    {
+        SetTradeState(TradeState.Failed);
+        if (_consecutiveConnectionFailures % ConnectFailuresBeforeWait == 0)
+            await RestartGamePLZA(token).ConfigureAwait(false);
+        else
+            await RecoverToOverworld(token).ConfigureAwait(false);
+        StartFromOverworld = true;
     }
 
     #endregion
@@ -1418,12 +1487,8 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
 
             if (!await ConnectAndEnterPortal(token).ConfigureAwait(false))
             {
-                Log("Connection error. Restarting...");
-                SetTradeState(TradeState.Failed);
-                // Going online failed: really restart the game (a fresh game starts offline and connects cleanly).
-                // No partner is connected here, and the caller returns RecoverStart, so one restart per trade at most.
-                await RestartGamePLZA(token).ConfigureAwait(false);
-                StartFromOverworld = true;
+                Log("Connection error. This trade will be requeued.");
+                await RecoverFromFailedConnect(token).ConfigureAwait(false);
                 return false;
             }
         }
@@ -1445,11 +1510,8 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
                 await RecoverToOverworld(token).ConfigureAwait(false);
                 if (!await ConnectAndEnterPortal(token).ConfigureAwait(false))
                 {
-                    Log("Connection failed. Restarting...");
-                    SetTradeState(TradeState.Failed);
-                    // Same as above: restart the game instead of only going back to the overworld.
-                    await RestartGamePLZA(token).ConfigureAwait(false);
-                    StartFromOverworld = true;
+                    Log("Connection failed. This trade will be requeued.");
+                    await RecoverFromFailedConnect(token).ConfigureAwait(false);
                     return false;
                 }
             }
@@ -1849,10 +1911,10 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
         // If we were connected to a partner before restart, prevent soft ban
         if (_wasConnectedToPartner)
         {
+            _wasConnectedToPartner = false; // first: a restart inside the step below must not start the step again
             Log("Preventing trade soft ban - connecting with random partner to clear trade state...");
 
             await PreventTradeSoftBan(token).ConfigureAwait(false);
-            _wasConnectedToPartner = false; // Reset the flag after recovery
         }
     }
 
@@ -1892,8 +1954,10 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
             await Task.Delay(1_000, token).ConfigureAwait(false);
             if (++attempts > 30)
             {
-                Log("Failed to connect online during soft ban prevention.");
-                await RecoverToOverworld(token).ConfigureAwait(false);
+                // Usually it did connect and only its message is in the way (see ConnectAndEnterPortal). Close it: the
+                // next trade then finds the game online.
+                Log("The game doesn't show as online for the soft ban prevention. Closing any message and moving on.");
+                await BackOutToOverworld(token).ConfigureAwait(false);
                 return;
             }
         }
