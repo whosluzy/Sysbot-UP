@@ -215,7 +215,51 @@ public class RecoveryTests
             var read = socket.PointerAll([0x10], CancellationToken.None);
             // 30 s read limit, reconnect, the same read asked once more (another 30 s): it must end, not hang.
             (await Task.WhenAny(read, Task.Delay(TimeSpan.FromSeconds(100)))).Should().Be(read);
-            (await read).Should().Be(0UL, "no answer means \"not resolved\"");
+            // a second read with no answer is reported as a connection error (the bot then reconnects), not as an empty answer
+            await FluentActions.Awaiting(() => read).Should().ThrowAsync<SocketException>();
+        }
+        finally
+        {
+            listener.Stop();
+        }
+    }
+
+    [Fact]
+    public async Task AConnectionDroppedMidReadIsReconnectedAndTheReadAnswered()
+    {
+        var port = FreePort();
+        var listener = new TcpListener(IPAddress.Loopback, port);
+        listener.Start();
+        var server = Task.Run(async () =>
+        {
+            // First connection: take the request, then drop the connection without answering (Wi-Fi drop).
+            using (var first = await listener.AcceptTcpClientAsync())
+            {
+                var buf = new byte[256];
+                await first.GetStream().ReadAsync(buf);
+            }
+            // Second connection (the in-place reconnect): answer every pointerAll with an address.
+            using var second = await listener.AcceptTcpClientAsync();
+            var reader = new System.IO.StreamReader(second.GetStream());
+            var stream = second.GetStream();
+            string? line;
+            while ((line = await reader.ReadLineAsync()) != null)
+            {
+                if (line.StartsWith("pointerAll"))
+                {
+                    var answer = System.Text.Encoding.ASCII.GetBytes("0000000012345678\n");
+                    await stream.WriteAsync(answer);
+                    return;
+                }
+            }
+        });
+        try
+        {
+            var socket = SwitchSocketAsync.CreateInstance(new SwitchConnectionConfig { IP = "127.0.0.1", Port = port, Protocol = SwitchProtocol.WiFi });
+            socket.Connect();
+            var read = socket.PointerAll([0x10], CancellationToken.None);
+            (await Task.WhenAny(read, Task.Delay(TimeSpan.FromSeconds(60)))).Should().Be(read);
+            (await read).Should().NotBe(0UL, "the read is asked again on the new connection and answered");
         }
         finally
         {

@@ -168,7 +168,22 @@ public sealed class SwitchSocketAsync : SwitchSocket, ISwitchConnectionAsync
     {
         await SendAsync(command, token).ConfigureAwait(false);
         var buffer = new byte[length];
-        await Connection.ReceiveAsync(buffer, token);
+        // Same wait limit as the other reads: an answer that never comes (Wi-Fi gone after the request was delivered)
+        // left the bot waiting forever. Report it as a connection error so the bot's own reconnect/recovery takes over.
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(ReadTimeoutSeconds));
+        try
+        {
+            await Connection.ReceiveAsync(buffer, timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            LogError($"ReadRaw: no answer from the console in {ReadTimeoutSeconds} s. Treating the connection as dropped.");
+            // Throw the silent socket away: it still says "connected", and a late answer on it would be read as the answer
+            // to a later command. The next command then fails at once and the normal reconnect opens a new connection.
+            DropConnection();
+            throw new SocketException((int)SocketError.TimedOut);
+        }
         return buffer;
     }
 
@@ -285,7 +300,17 @@ public sealed class SwitchSocketAsync : SwitchSocket, ISwitchConnectionAsync
         if (!await ReconnectAsync(token).ConfigureAwait(false))
             throw new SocketException((int)SocketError.NotConnected);
         _dropped = false;
-        return await ReadBytesFromCmdOnceAsync(cmd, length, token).ConfigureAwait(false);
+        var retry = await ReadBytesFromCmdOnceAsync(cmd, length, token).ConfigureAwait(false);
+        // The repeated read dropped too: count it and report a connection error, not an empty answer
+        // (callers took the empty array as real data). No further retry here, so this cannot loop.
+        if (_dropped)
+        {
+            ConnectionDrops++;
+            LogError("The read failed again right after reconnecting. Reporting a connection error.");
+            DropConnection(); // same reason as in ReadRaw: never reuse a socket that went silent
+            throw new SocketException((int)SocketError.ConnectionReset);
+        }
+        return retry;
     }
 
     /// <summary>Opens a new connection to the console after it dropped the old one (same setup as a fresh start).</summary>

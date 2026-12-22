@@ -434,15 +434,16 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
     {
         int attemptCount = 0;
         const int maxAttempt = 5;
-        const int waitTime = 10; // time in minutes to wait after max attempts
+        // Was 10 minutes: this runs inside a customer's trade, and a failure now hands the turn back instead of holding it.
+        const int waitTime = 1; // time in minutes to wait after max attempts
         int recheckDelayMs = 5000; // Start with 5 seconds, will increase with exponential backoff
 
-        while (true) // Loop until a successful connection is made or the task is canceled
+        while (true) // Loop until connected, canceled, or the attempts run out (then the game is restarted and this fails)
         {
             if (token.IsCancellationRequested)
             {
                 Log("Connection attempt canceled.");
-                break;
+                return false; // not online: don't let the caller carry on as if connected
             }
             try
             {
@@ -462,10 +463,12 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
                     await Click(B, 0_500, token).ConfigureAwait(false);
                     Log($"Waiting for {waitTime} minutes before attempting to reconnect.");
                     await Task.Delay(TimeSpan.FromMinutes(waitTime), token).ConfigureAwait(false);
+                    // The reopened game is on the overworld with new memory addresses, not in the Portal: re-read the
+                    // offsets and report failure so the caller starts over from the overworld instead of pressing on here.
                     Log("Attempting to reopen the game.");
-                    await ReOpenGame(Hub.Config, token).ConfigureAwait(false);
-                    attemptCount = 0; // Reset attempt count
-                    recheckDelayMs = 5000; // Reset delay after softban wait
+                    await RestartGameSV(token).ConfigureAwait(false);
+                    StartFromOverworld = true;
+                    return false;
                 }
 
                 attemptCount++;
@@ -498,14 +501,17 @@ public class PokeTradeBotSV(PokeTradeHub<PK9> Hub, PokeBotState Config) : PokeRo
             {
                 Log($"Exception occurred during connection attempt: {ex.Message}");
 
+                // Count failed tries here too: an error before the count above would otherwise repeat forever.
+                attemptCount++;
                 if (attemptCount >= maxAttempt)
                 {
                     Log($"Failed to connect after {maxAttempt} attempts due to exception. Waiting for {waitTime} minutes before retrying.");
                     await Task.Delay(TimeSpan.FromMinutes(waitTime), token).ConfigureAwait(false);
+                    // Same as above: fresh offsets, and the caller starts over from the overworld.
                     Log("Attempting to reopen the game.");
-                    await ReOpenGame(Hub.Config, token).ConfigureAwait(false);
-                    attemptCount = 0;
-                    recheckDelayMs = 5000; // Reset delay after exception recovery
+                    await RestartGameSV(token).ConfigureAwait(false);
+                    StartFromOverworld = true;
+                    return false;
                 }
             }
         }

@@ -592,30 +592,34 @@ public sealed class StoreBridge<T> where T : PKM, new()
     /// was reported). Once it missed the same customer StoreSettings.RebootAfterSameCustomerMisses times (within 12 h),
     /// that Switch is rebooted with its own panel buttons: Idle now (it finishes this trade and takes no new one), then
     /// Reboot. Meanwhile the website sends that customer to another bot of the game when one is online, and this
-    /// program's other Switches keep taking its queue.
+    /// program's other Switches keep taking its queue. The same reboot happens after
+    /// StoreSettings.RebootAfterMissesInARow misses in a row for any customers with no successful trade in between.
     /// </summary>
     private void NoShow(PokeRoutineExecutor<T> bot, string customer)
     {
         var limit = _settings.RebootAfterSameCustomerMisses;
-        if (limit <= 0)
+        var rowLimit = _settings.RebootAfterMissesInARow;
+        if (limit <= 0 && rowLimit <= 0)
             return;
         var name = bot.Connection.Name;
-        var count = _reboots.CountNoShow(bot, customer, limit, out var rebootNow);
+        var count = _reboots.CountNoShow(bot, customer, limit, rowLimit, out var rebootNow, out var inARow);
         if (!rebootNow)
         {
-            if (count > 0)
+            if (count > 0 && limit > 0)
                 LogUtil.LogInfo($"Store: {name} couldn't find a website customer ({count} times for this customer; it reboots automatically at {limit}).", "WebTrade");
             return;
         }
 
+        // Either the same customer was missed too often, or too many customers in a row with no successful trade.
+        var why = inARow ? $"website customers {rowLimit} times in a row" : $"the same website customer {limit} times";
         var panel = PanelFor(bot);
         if (panel == null || !panel.Idle())
         {
             _reboots.Done(bot);
-            LogUtil.LogError($"Store: {name} couldn't find the same website customer {limit} times, but it can't be rebooted automatically right now (stopped, set to Idle, or not in this program's bot list). Reboot it from its panel if it keeps missing customers.", "WebTrade");
+            LogUtil.LogError($"Store: {name} couldn't find {why}, but it can't be rebooted automatically right now (stopped, set to Idle, or not in this program's bot list). Reboot it from its panel if it keeps missing customers.", "WebTrade");
             return;
         }
-        LogUtil.LogInfo($"Store: {name} couldn't find the same website customer {limit} times. It finishes this trade, then reboots (the same as its Reboot button). Other Switches keep trading.", "WebTrade");
+        LogUtil.LogInfo($"Store: {name} couldn't find {why}. It finishes this trade, then reboots (the same as its Reboot button). Other Switches keep trading.", "WebTrade");
         _ = Task.Run(async () =>
         {
             try
@@ -678,7 +682,9 @@ public sealed class StoreBridge<T> where T : PKM, new()
         }
         foreach (var b in bots)
         {
-            if (b.IsRunning && !b.IsPaused)
+            // IsRunning is already true while a bot is still trying to reach its console (crash recovery retries):
+            // a Switch that isn't connected must not be offered to the store.
+            if (b.IsRunning && !b.IsPaused && b.Bot.Connection.Connected)
                 routines.Add(b.Bot.Config.CurrentRoutineType);
         }
         return routines;

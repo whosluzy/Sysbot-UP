@@ -36,4 +36,7 @@ public sealed class StoreSettings
 
     [Category(Store), Description("Reboot a Switch (the same as its Reboot button: the game closes and reopens, then the bot trades again) once its trade bot couldn't find the SAME website customer this many times in Link Trade within 12 hours, with no successful trade (Discord or website) on that Switch in between. Only that Switch reboots, after its current trade; the website sends that customer to another bot of the game when one is online. Discord, admin and test orders don't count. 0 = never.")]
     public int RebootAfterSameCustomerMisses { get; set; } = 5;
+
+    [Category(Store), Description("Also reboot a Switch (the same way, after its current trade) once its trade bot couldn't find website customers this many times in a row within 12 hours, whoever they were, with no successful trade (Discord or website) on that Switch in between. Catches a Switch that went offline while every customer is missed only once. Discord, admin and test orders don't count. 0 = never.")]
+    public int RebootAfterMissesInARow { get; set; } = 6;
 }

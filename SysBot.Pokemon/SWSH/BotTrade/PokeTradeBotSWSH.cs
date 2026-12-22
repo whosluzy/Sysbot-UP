@@ -290,7 +290,7 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
             if (!await IsOnOverworld(OverworldOffset, token).ConfigureAwait(false))
             {
                 SendCollectedPokemonAndCleanup();
-                await ExitTrade(true, token).ConfigureAwait(false);
+                await ExitTrade(true, token, restartIfStuck: true).ConfigureAwait(false);
                 return PokeTradeResult.RecoverStart;
             }
 
@@ -738,7 +738,7 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
 
             if (!await IsOnOverworld(OverworldOffset, token).ConfigureAwait(false))
             {
-                await ExitTrade(true, token).ConfigureAwait(false);
+                await ExitTrade(true, token, restartIfStuck: true).ConfigureAwait(false);
                 return PokeTradeResult.RecoverStart;
             }
 
@@ -1284,7 +1284,7 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
 
         if (!await IsOnOverworld(OverworldOffset, token).ConfigureAwait(false))
         {
-            await ExitTrade(true, token).ConfigureAwait(false);
+            await ExitTrade(true, token, restartIfStuck: true).ConfigureAwait(false);
             return PokeTradeResult.RecoverStart;
         }
 
@@ -1500,7 +1500,7 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
         return await ReadUntilChanged(offset, oldEC, waitms, waitInterval, false, token).ConfigureAwait(false);
     }
 
-    private async Task ExitTrade(bool unexpected, CancellationToken token)
+    private async Task ExitTrade(bool unexpected, CancellationToken token, bool restartIfStuck = false)
     {
         if (unexpected)
             Log("Unexpected behavior, recovering position.");
@@ -1519,7 +1519,17 @@ public class PokeTradeBotSWSH(PokeTradeHub<PK8> hub, PokeBotState config) : Poke
 
             attempts++;
             if (attempts >= 15)
+            {
+                // B, B, A cannot leave this screen (game crashed to HOME or froze): restart once, or every later trade fails the same way.
+                // Only the checks at the start of a trade ask for this, so a game is never restarted once a partner was found.
+                if (restartIfStuck)
+                {
+                    Log("Failed to return to the overworld. Restarting the game.");
+                    await RestartGameSWSH(token).ConfigureAwait(false); // also re-caches the session offsets
+                    await SetCurrentBox(0, token).ConfigureAwait(false); // the reopened game is back on its saved box
+                }
                 break;
+            }
 
             await Click(B, 1_000, token).ConfigureAwait(false);
             await Click(B, 1_000, token).ConfigureAwait(false);

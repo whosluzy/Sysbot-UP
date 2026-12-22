@@ -47,6 +47,20 @@ public class BotSource<T>(RoutineExecutor<T> Bot) : IDisposable
             .ContinueWith(_ => IsPaused = false, TaskContinuationOptions.OnlyOnFaulted);
     }
 
+    /// <summary>
+    /// Undoes a Pause on a bot that is no longer running (it crashed while it was paused). Without this it keeps
+    /// StopRequested, so the recovery service treats the crash as a stop by the owner and never restarts it.
+    /// Does nothing on a running or stopping bot.
+    /// </summary>
+    public void ReleasePause()
+    {
+        if (IsPaused && !IsRunning && !IsStopping)
+        {
+            IsPaused = false;
+            StopRequested = false;
+        }
+    }
+
     // Dec 19 2026: the old version set IsRunning = true right away, but the Stop it had just started set it back to false a
     // moment later while the reboot was still going. "Restart all consoles" then sent Start 5 s later, which ran the bot on
     // the same connection as the reboot ("Already connected prior, skipping initial connection") and both crashed; when
@@ -116,6 +130,7 @@ public class BotSource<T>(RoutineExecutor<T> Bot) : IDisposable
         if (IsRunning || IsStopping)
             return;
 
+        IsPaused = false; // a bot that crashed while paused must not start as "paused" (the Stop above returned early)
         StopRequested = false;
         LastRunFaulted = false;
         HasStarted = true;

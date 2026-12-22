@@ -666,8 +666,19 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
         }
 
         // From here, we should be able to press B to get to overworld.
+        // Bounded: if B alone does not get there in about 60 s (frozen game, a box that needs A), hand over to
+        // RecoverToOverworld, which also tries A and restarts the game if needed. The trade is already over here.
+        var bPresses = 0;
         while (!await CheckIfOnOverworld(token).ConfigureAwait(false))
+        {
+            if (++bPresses > 300)
+            {
+                Log("Could not return to overworld by pressing B. Recovering...");
+                await RecoverToOverworld(token).ConfigureAwait(false);
+                break;
+            }
             await Click(B, 0_200, token).ConfigureAwait(false);
+        }
 
         Log("Returned to overworld.");
         SetTradeState(TradeState.Failed);
@@ -1156,6 +1167,7 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
         {
             Log(e.Message);
             result = PokeTradeResult.ExceptionInternal;
+            StartFromOverworld = true; // unknown screen after an error: make the next trade re-check the overworld
             if (detail.Type == PokeTradeType.Batch)
                 await HandleAbortedBatchTrade(detail, type, priority, result, token).ConfigureAwait(false);
             else
@@ -1280,7 +1292,10 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
             {
                 Log("Connection error. Restarting...");
                 SetTradeState(TradeState.Failed);
-                await RecoverToOverworld(token).ConfigureAwait(false);
+                // Going online failed: really restart the game (a fresh game starts offline and connects cleanly).
+                // No partner is connected here, and the caller returns RecoverStart, so one restart per trade at most.
+                await RestartGamePLZA(token).ConfigureAwait(false);
+                StartFromOverworld = true;
                 return false;
             }
         }
@@ -1304,7 +1319,9 @@ public class PokeTradeBotPLZA(PokeTradeHub<PA9> Hub, PokeBotState Config) : Poke
                 {
                     Log("Connection failed. Restarting...");
                     SetTradeState(TradeState.Failed);
-                    await RecoverToOverworld(token).ConfigureAwait(false);
+                    // Same as above: restart the game instead of only going back to the overworld.
+                    await RestartGamePLZA(token).ConfigureAwait(false);
+                    StartFromOverworld = true;
                     return false;
                 }
             }

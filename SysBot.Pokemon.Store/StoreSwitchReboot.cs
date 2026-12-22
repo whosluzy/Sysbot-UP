@@ -48,6 +48,8 @@ public sealed record SwitchRebootTimings(TimeSpan Poll, TimeSpan IdleWait, TimeS
 /// Counted per Switch and per customer, within <see cref="Window"/> (the website uses the same window to send that
 /// customer to another bot). Any successful trade on that Switch (Discord or website) clears all of its counts. Only
 /// real website customers' misses count (no Discord, admin or test orders), and only that one Switch reboots.
+/// A second count per Switch, misses in a row for any customers, catches a Switch that is offline while every
+/// customer is missed only once.
 /// </summary>
 public sealed class StoreSwitchReboot
 {
@@ -55,6 +57,7 @@ public sealed class StoreSwitchReboot
     public static readonly TimeSpan Window = TimeSpan.FromHours(12);
 
     private readonly Dictionary<object, Dictionary<string, List<DateTime>>> _misses = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<object, List<DateTime>> _inARow = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<object> _rebooting = new(ReferenceEqualityComparer.Instance);
     private readonly object _sync = new();
 
@@ -65,13 +68,26 @@ public sealed class StoreSwitchReboot
     /// while it reboots, and a limit of 0 or less never reboots.
     /// </summary>
     public int CountNoShow(object bot, string customer, int limit, out bool rebootNow, DateTime? now = null)
+        => CountNoShow(bot, customer, limit, 0, out rebootNow, out _, now);
+
+    /// <summary>
+    /// The same, and also counts this Switch's misses in a row for any customers (within <see cref="Window"/>, cleared
+    /// by <see cref="Traded"/>). <paramref name="rebootNow"/> is also true when that count reached
+    /// <paramref name="inARowLimit"/> (0 or less = off); <paramref name="inARow"/> then says it was this count.
+    /// </summary>
+    public int CountNoShow(object bot, string customer, int limit, int inARowLimit, out bool rebootNow, out bool inARow, DateTime? now = null)
     {
         var at = now ?? DateTime.UtcNow;
         lock (_sync)
         {
             rebootNow = false;
+            inARow = false;
             if (_rebooting.Contains(bot))
                 return 0;
+            if (!_inARow.TryGetValue(bot, out var row))
+                _inARow[bot] = row = [];
+            row.RemoveAll(t => at - t >= Window);
+            row.Add(at);
             if (!_misses.TryGetValue(bot, out var byCustomer))
                 _misses[bot] = byCustomer = new Dictionary<string, List<DateTime>>(StringComparer.Ordinal);
             if (!byCustomer.TryGetValue(customer, out var times))
@@ -79,11 +95,14 @@ public sealed class StoreSwitchReboot
             times.RemoveAll(t => at - t >= Window);
             times.Add(at);
             var count = times.Count;
-            if (limit > 0 && count >= limit)
+            var sameCustomer = limit > 0 && count >= limit;
+            if (sameCustomer || (inARowLimit > 0 && row.Count >= inARowLimit))
             {
                 _misses.Remove(bot);
+                _inARow.Remove(bot);
                 _rebooting.Add(bot);
                 rebootNow = true;
+                inARow = !sameCustomer;
             }
             return count;
         }
@@ -103,7 +122,10 @@ public sealed class StoreSwitchReboot
     public void Traded(object bot)
     {
         lock (_sync)
+        {
             _misses.Remove(bot);
+            _inARow.Remove(bot);
+        }
     }
 
     /// <summary>
@@ -181,7 +203,12 @@ internal sealed class BotSourcePanel(BotSource<PokeBotState> source, BotRecovery
 
     public void Stop() => source.Stop();
     public void Reboot() => source.RebootAndStop();
-    public void TradeAgain() => source.Bot.Config.Initialize(routine);
+    public void TradeAgain()
+    {
+        source.Bot.Config.Initialize(routine);
+        // A bot that crashed while it was set to Idle for the reboot is handed back to crash recovery, not left "stopped".
+        source.ReleasePause();
+    }
 
     public void HoldRecovery(bool hold)
     {

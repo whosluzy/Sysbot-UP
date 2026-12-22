@@ -124,6 +124,8 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
             }
             await RestartGameIfCantLeaveUnionRoom(token).ConfigureAwait(false);
             SeenConnectionDrops = SwitchConnection.ConnectionDrops; // the bot is starting fresh, earlier drops don't matter
+            UnionRoomEntryFailures = 0; // same for the entry back-off: no leftover wait after a stop and start
+            UnionRoomEntryBackoffPending = false;
             OnConnectionSuccess();
             Log($"Starting main {nameof(PokeTradeBotBS)} loop.");
             await InnerLoop(sav, token).ConfigureAwait(false);
@@ -408,6 +410,15 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
         int waitCounter = 0;
         while (!token.IsCancellationRequested && Config.NextRoutineType == type)
         {
+            // Two or more trades in a row could not get into the Union Room (internet or servers down): wait before
+            // taking the next customer, so the queue is not used up during the outage. Nobody is out of the queue here.
+            if (UnionRoomEntryBackoffPending)
+            {
+                UnionRoomEntryBackoffPending = false;
+                await WaitAfterUnionRoomEntryFailures(type, token).ConfigureAwait(false);
+                continue;
+            }
+
             var (detail, priority) = GetTradeData(type);
             if (detail is null)
             {
@@ -977,6 +988,7 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
                 }
                 return PokeTradeResult.RecoverEnterUnionRoom;
             }
+            UnionRoomEntryFailures = 0; // got into the Union Room: going online works
             if (dropped && attempt < 2)
                 continue;
             break;
@@ -1203,6 +1215,10 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
             else
                 result = await PerformLinkCodeTrade(sav, detail, token).ConfigureAwait(false);
 
+            // Counted across customers; DoTrades waits before the next one when it happens twice in a row.
+            if (result == PokeTradeResult.RecoverEnterUnionRoom && ++UnionRoomEntryFailures >= 2)
+                UnionRoomEntryBackoffPending = true;
+
             if (result != PokeTradeResult.Success)
             {
                 if (detail.Type == PokeTradeType.Batch)
@@ -1315,6 +1331,7 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
                 await RestartGameBDSP(token).ConfigureAwait(false);
                 return PokeTradeResult.RecoverEnterUnionRoom;
             }
+            UnionRoomEntryFailures = 0; // got into the Union Room: going online works
             if (dropped && attempt < 2)
                 continue;
             break;
@@ -1769,6 +1786,31 @@ public class PokeTradeBotBS : PokeRoutineExecutor8BS, ICountBot, ITradeBot, IDis
         // Restarts, caches the session offsets again and records the new count after the restart.
         await RestartGameBDSP(token).ConfigureAwait(false);
         return true;
+    }
+
+    // Trades in a row that could not get into the Union Room without a counted connection drop (internet out or the
+    // Global Room servers down while the console is still reachable). Reset as soon as one gets in.
+    private int UnionRoomEntryFailures;
+    private bool UnionRoomEntryBackoffPending;
+
+    // One wait per failure, 1 / 2 / 5 minutes (capped). The next customer taken afterwards is the probe.
+    private async Task WaitAfterUnionRoomEntryFailures(PokeRoutineType type, CancellationToken token)
+    {
+        var minutes = UnionRoomEntryFailures switch
+        {
+            <= 2 => 1,
+            3 => 2,
+            _ => 5,
+        };
+        Log($"Couldn't enter the Union Room {UnionRoomEntryFailures} times in a row. Waiting {minutes} min before the next trade.");
+        // Same anti-idle as the queue wait (WaitForQueueStep), so the console does not go to sleep during the wait.
+        for (int i = 0; i < minutes * 60 && !token.IsCancellationRequested && Config.NextRoutineType == type; i++)
+        {
+            if (i % 10 == 9 && Hub.Config.AntiIdle)
+                await Click(B, 1_000, token).ConfigureAwait(false);
+            else
+                await Task.Delay(1_000, token).ConfigureAwait(false);
+        }
     }
 
     private async Task RestartGameIfCantLeaveUnionRoom(CancellationToken token)
